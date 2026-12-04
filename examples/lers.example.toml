@@ -1,6 +1,10 @@
 # Example lers daemon configuration. Validate it with `lers daemon --check -c lers.toml`, then run
 # `lers daemon -c lers.toml`.
 #
+# The daemon issues every certificate listed here that is not in the storage directory yet, renews
+# the certificates when they are due and runs their deploy hooks. Send it SIGHUP to reload this
+# file, and SIGTERM to stop it.
+#
 # - lers reads no environment variables: every setting and credential is written here or comes
 #   from a file referenced here.
 # - If this file contains credentials, set its mode to 0600; otherwise the daemon warns at startup.
@@ -12,8 +16,14 @@
 storage = "/var/lib/lers"
 # Maximum interval between two renewal checks, in seconds.
 check_interval_secs = 3600
-# Timeout for cleaning up challenge records in the background, in seconds.
+# Timeout for cleaning up challenge records in the background, in seconds; read at startup only.
 cleanup_timeout_secs = 120
+# Standalone HTTP-01 server, which runs while a certificate uses http-01 without a webroot. [::]
+# covers IPv4 too where the system allows dual-stack sockets. Ports below 1024 need root or
+# CAP_NET_BIND_SERVICE.
+http_listen = "[::]:80"
+# Standalone TLS-ALPN-01 listener, which runs while a certificate uses tls-alpn-01.
+alpn_listen = "[::]:443"
 
 [renewal]
 # Without a usable ARI window, renew once the remaining validity drops below this percentage of the
@@ -47,11 +57,30 @@ propagation_timeout_secs = 300
 [dns_provider.config.env]
 DNS_API_TOKEN = "replace-me"
 
+# Programs to run after a certificate was issued or renewed, for example to reload the web server
+# that uses it. A hook runs as <command> <args...> in an empty environment that holds only PATH,
+# the variables declared in `env` and these: LERS_TENANT, LERS_CERT_NAME, LERS_CERT_DIR,
+# LERS_FULLCHAIN_PATH, LERS_PRIVKEY_PATH, LERS_SUBJECTS (separated by spaces), LERS_SERIAL and
+# LERS_NOT_AFTER (RFC 3339). A failure is logged; the new certificate stays in use.
+[[deploy_hook]]
+name = "reload-nginx"
+command = "/bin/sh"
+args = ["-c", "nginx -t && nginx -s reload"]
+timeout_secs = 60
+# PATH of the program.
+path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Environment variables; the values are kept as SecretString.
+# env = { DEPLOY_TOKEN = "replace-me" }
+
 # Each tenant has its own ACME account; the tenant name is also the account name in the storage
-# directory.
+# directory. The daemon restores the saved account, or registers a new one with the contact, terms
+# of service agreement and EAB credentials below and saves it.
 [[tenant]]
 name = "corp"
 directory = "letsencrypt-staging"
+# Trust only the roots in this PEM file when connecting to the CA, instead of the system trust
+# store:
+# ca_bundle = "/etc/lers/ca.pem"
 contact = ["mailto:ops@example.com"]
 terms_of_service = "agreed"
 # Account key algorithm. Defaults to ec-p256 because RFC 8555 §6.2 requires every server to
@@ -62,9 +91,15 @@ account_key = "ec-p256"
 name = "www.example.com"
 subjects = ["www.example.com", "example.com"]
 challenge = "http-01"
+# Write the challenge files under the document root of a running web server instead of answering
+# from the standalone server:
+# webroot = "/var/www/html"
 # Certificate key algorithm. Defaults to ec-p384, following Let's Encrypt's recommendation of
 # 2026-12-03; rsa3072 is the recommended RSA size.
 key_type = "ec-p384"
+# Prefer the alternate chain whose topmost certificate is issued by this common name:
+# preferred_chain = "ISRG Root X2"
+deploy_hook = "reload-nginx"
 
 [[tenant.certificate]]
 name = "_.example.com"

@@ -34,7 +34,7 @@ enum Command {
     /// Inspect DNS providers
     #[command(subcommand)]
     Dns(DnsCommand),
-    /// Run as a daemon from a configuration file: schedule renewals and hot-reload certificates
+    /// Run as a daemon from a configuration file: issue, renew and deploy its certificates
     Daemon(DaemonArgs),
 }
 

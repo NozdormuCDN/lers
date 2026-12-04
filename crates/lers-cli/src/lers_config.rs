@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lers_core::{AriUsage, RenewalPolicy, TermsOfService};
+use lers_core::{AriUsage, CertificateSpec, RenewalPolicy, TermsOfService};
 use lers_crypto::KeyAlgorithm;
 use lers_dns::{DynDnsProvider, ProviderRegistry};
 use lers_storage::{AccountId, CertName};
@@ -14,10 +15,13 @@ use zeroize::Zeroizing;
 
 use crate::ca_directory::CaDirectory;
 use crate::challenge_kind::ChallengeKind;
+use crate::challenge_setup::{DEFAULT_ALPN_LISTEN, DEFAULT_HTTP_LISTEN};
 use crate::cli_error::CliError;
 use crate::config_subject::ConfigSubject;
 use crate::contact::Contact;
+use crate::deploy_hook::DeployHook;
 use crate::report;
+use crate::trust_args;
 
 const DEFAULT_CHECK_INTERVAL_SECS: NonZeroU64 = NonZeroU64::new(3600).unwrap();
 const DEFAULT_CLEANUP_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(120).unwrap();
@@ -38,6 +42,9 @@ pub(crate) struct LersConfig {
     /// DNS provider instances.
     #[serde(default, rename = "dns_provider")]
     pub(crate) dns_providers: Vec<DnsProviderSettings>,
+    /// Programs to run after certificates were renewed.
+    #[serde(default, rename = "deploy_hook")]
+    pub(crate) deploy_hooks: Vec<DeployHook>,
     /// Tenants; each tenant has its own ACME account.
     #[serde(default, rename = "tenant")]
     pub(crate) tenants: Vec<TenantSettings>,
@@ -52,9 +59,18 @@ pub(crate) struct DaemonSettings {
     /// Maximum interval between two renewal checks, in seconds.
     #[serde(default = "default_check_interval_secs")]
     pub(crate) check_interval_secs: NonZeroU64,
-    /// Timeout for cleaning up challenge records in the background, in seconds.
+    /// Timeout for cleaning up challenge records in the background, in seconds. Read at startup;
+    /// a reload keeps the old value.
     #[serde(default = "default_cleanup_timeout_secs")]
     pub(crate) cleanup_timeout_secs: NonZeroU64,
+    /// Address of the standalone HTTP-01 server, which runs while a certificate uses http-01
+    /// without a webroot.
+    #[serde(default = "default_http_listen")]
+    pub(crate) http_listen: SocketAddr,
+    /// Address of the standalone TLS-ALPN-01 listener, which runs while a certificate uses
+    /// tls-alpn-01.
+    #[serde(default = "default_alpn_listen")]
+    pub(crate) alpn_listen: SocketAddr,
 }
 
 /// `[renewal]`.
@@ -106,6 +122,10 @@ pub(crate) struct TenantSettings {
     pub(crate) name: AccountId,
     /// ACME directory.
     pub(crate) directory: CaDirectory,
+    /// Trust only the root certificates in this PEM file when connecting to the CA, instead of
+    /// the system trust store.
+    #[serde(default)]
+    pub(crate) ca_bundle: Option<PathBuf>,
     /// Contact emails.
     #[serde(default)]
     pub(crate) contact: Vec<Contact>,
@@ -157,12 +177,22 @@ pub(crate) struct CertificateSettings {
     /// Name of the DNS provider instance used for dns-01.
     #[serde(default)]
     pub(crate) dns_provider: Option<String>,
+    /// For http-01, write the challenge files under this document root of a running web server
+    /// instead of answering from the standalone server.
+    #[serde(default)]
+    pub(crate) webroot: Option<PathBuf>,
     /// Certificate private key algorithm; defaults to [`KeyAlgorithm::CERTIFICATE_DEFAULT`].
     #[serde(default = "default_certificate_key")]
     pub(crate) key_type: KeyAlgorithm,
     /// ACME profile.
     #[serde(default)]
     pub(crate) profile: Option<String>,
+    /// Prefer the alternate chain whose topmost certificate is issued by this common name.
+    #[serde(default)]
+    pub(crate) preferred_chain: Option<String>,
+    /// Name of the deploy hook to run after each renewal.
+    #[serde(default)]
+    pub(crate) deploy_hook: Option<String>,
 }
 
 /// A problem in the configuration text; the caller adds the file path to turn it into a
@@ -212,6 +242,73 @@ impl LersConfig {
             .map(|certificate| &certificate.name)
     }
 
+    /// Every managed certificate with its tenant.
+    pub(crate) fn certificates(
+        &self,
+    ) -> impl Iterator<Item = (&TenantSettings, &CertificateSettings)> + use<'_> {
+        self.tenants.iter().flat_map(|tenant| {
+            tenant
+                .certificates
+                .iter()
+                .map(move |certificate| (tenant, certificate))
+        })
+    }
+
+    /// The deploy hook with this name.
+    pub(crate) fn deploy_hook(&self, name: &str) -> Option<&DeployHook> {
+        self.deploy_hooks.iter().find(|hook| hook.name == name)
+    }
+
+    /// Address of the standalone HTTP-01 server, if a certificate needs it.
+    pub(crate) fn http01_listen(&self) -> Option<SocketAddr> {
+        self.certificates()
+            .any(|(_, certificate)| {
+                certificate.challenge == ChallengeKind::Http01 && certificate.webroot.is_none()
+            })
+            .then_some(self.daemon.http_listen)
+    }
+
+    /// Address of the standalone TLS-ALPN-01 listener, if a certificate needs it.
+    pub(crate) fn tls_alpn01_listen(&self) -> Option<SocketAddr> {
+        self.certificates()
+            .any(|(_, certificate)| certificate.challenge == ChallengeKind::TlsAlpn01)
+            .then_some(self.daemon.alpn_listen)
+    }
+
+    /// Checks the files the configuration names: CA bundles must contain certificates, webroots
+    /// must be directories and deploy hooks given by absolute path must exist. EAB key files are
+    /// read only when an account is registered.
+    pub(crate) fn check_files(&self, path: &Path) -> Result<(), CliError> {
+        for tenant in &self.tenants {
+            if let Some(bundle) = &tenant.ca_bundle {
+                trust_args::load_roots(bundle)?;
+            }
+        }
+        for (_, certificate) in self.certificates() {
+            if let Some(webroot) = &certificate.webroot
+                && !webroot.is_dir()
+            {
+                return Err(ConfigIssue::Invalid(format!(
+                    "certificate `{}`: webroot `{}` is not a directory",
+                    certificate.name,
+                    webroot.display()
+                ))
+                .at(path));
+            }
+        }
+        for hook in &self.deploy_hooks {
+            if hook.command.is_absolute() && !hook.command.is_file() {
+                return Err(ConfigIssue::Invalid(format!(
+                    "deploy hook `{}`: program `{}` does not exist",
+                    hook.name,
+                    hook.command.display()
+                ))
+                .at(path));
+            }
+        }
+        Ok(())
+    }
+
     /// Builds every configured DNS provider instance, so that configuration errors surface early.
     pub(crate) fn build_dns_providers(
         &self,
@@ -241,6 +338,12 @@ impl LersConfig {
             self.daemon.check_interval_secs, self.daemon.cleanup_timeout_secs
         )?;
         writeln!(out, "Renewal policy      {}", self.renewal.describe())?;
+        if let Some(address) = self.http01_listen() {
+            writeln!(out, "HTTP-01 server      {address}")?;
+        }
+        if let Some(address) = self.tls_alpn01_listen() {
+            writeln!(out, "TLS-ALPN-01 server  {address}")?;
+        }
         for provider in &self.dns_providers {
             writeln!(
                 out,
@@ -248,9 +351,21 @@ impl LersConfig {
                 provider.name, provider.kind
             )?;
         }
+        for hook in &self.deploy_hooks {
+            writeln!(
+                out,
+                "Deploy hook         {} ({}, timeout {} s)",
+                hook.name,
+                hook.command.display(),
+                hook.timeout_secs
+            )?;
+        }
         for tenant in &self.tenants {
             writeln!(out, "Tenant {}", tenant.name)?;
             writeln!(out, "  CA directory      {}", tenant.directory)?;
+            if let Some(bundle) = &tenant.ca_bundle {
+                writeln!(out, "  CA bundle         {}", bundle.display())?;
+            }
             writeln!(out, "  Contact           {}", report::join(&tenant.contact))?;
             writeln!(
                 out,
@@ -273,11 +388,11 @@ impl LersConfig {
                     "    Subjects        {}",
                     report::join(certificate.subjects.iter().map(ConfigSubject::get))
                 )?;
-                let provider = certificate
-                    .dns_provider
-                    .as_deref()
-                    .map(|name| format!(" (DNS provider {name})"))
-                    .unwrap_or_default();
+                let provider = match (&certificate.dns_provider, &certificate.webroot) {
+                    (Some(name), _) => format!(" (DNS provider {name})"),
+                    (None, Some(webroot)) => format!(" (webroot {})", webroot.display()),
+                    (None, None) => String::new(),
+                };
                 writeln!(
                     out,
                     "    Challenge type  {}{provider}",
@@ -288,6 +403,14 @@ impl LersConfig {
                     out,
                     "    Profile         {}",
                     certificate.profile.as_deref().unwrap_or("-")
+                )?;
+                if let Some(issuer) = &certificate.preferred_chain {
+                    writeln!(out, "    Preferred chain {issuer}")?;
+                }
+                writeln!(
+                    out,
+                    "    Deploy hook     {}",
+                    certificate.deploy_hook.as_deref().unwrap_or("-")
                 )?;
             }
         }
@@ -309,6 +432,20 @@ impl LersConfig {
                 )));
             }
         }
+        let mut hooks = BTreeSet::new();
+        for hook in &self.deploy_hooks {
+            if hook.name.is_empty() {
+                return Err(ConfigIssue::Invalid(
+                    "deploy hook name must not be empty".to_owned(),
+                ));
+            }
+            if !hooks.insert(hook.name.as_str()) {
+                return Err(ConfigIssue::Invalid(format!(
+                    "duplicate deploy hook name `{}`",
+                    hook.name
+                )));
+            }
+        }
         let mut tenants = BTreeSet::new();
         let mut certificates = BTreeSet::new();
         for tenant in &self.tenants {
@@ -326,7 +463,7 @@ impl LersConfig {
                         certificate.name
                     )));
                 }
-                certificate.check(&providers).map_err(|reason| {
+                certificate.check(&providers, &hooks).map_err(|reason| {
                     ConfigIssue::Invalid(format!("certificate `{}`: {reason}", certificate.name))
                 })?;
             }
@@ -426,7 +563,23 @@ impl TosSetting {
 }
 
 impl CertificateSettings {
-    fn check(&self, providers: &BTreeSet<&str>) -> Result<(), String> {
+    /// What to request at each issuance; `None` if no subject is configured, which the
+    /// configuration check rules out.
+    pub(crate) fn spec(&self) -> Option<CertificateSpec> {
+        let (first, others) = self.subjects.split_first()?;
+        let mut spec = CertificateSpec::new(first.get().clone())
+            .subjects(others.iter().map(|subject| subject.get().clone()))
+            .key_algorithm(self.key_type);
+        if let Some(profile) = &self.profile {
+            spec = spec.profile(profile.clone());
+        }
+        if let Some(issuer) = &self.preferred_chain {
+            spec = spec.preferred_chain(issuer.clone());
+        }
+        Some(spec)
+    }
+
+    fn check(&self, providers: &BTreeSet<&str>, hooks: &BTreeSet<&str>) -> Result<(), String> {
         if self.subjects.is_empty() {
             return Err("at least one subject is required".to_owned());
         }
@@ -440,6 +593,14 @@ impl CertificateSettings {
                 self.dns_provider.is_some(),
             )
             .map_err(|error| error.to_string())?;
+        self.challenge
+            .check_option("webroot", ChallengeKind::Http01, self.webroot.is_some())
+            .map_err(|error| error.to_string())?;
+        if let Some(name) = &self.deploy_hook
+            && !hooks.contains(name.as_str())
+        {
+            return Err(format!("refers to unknown deploy hook `{name}`"));
+        }
         match (self.challenge, self.dns_provider.as_deref()) {
             (ChallengeKind::Dns01, None) => Err("dns-01 requires setting dns_provider".to_owned()),
             (_, Some(name)) if !providers.contains(name) => {
@@ -501,6 +662,14 @@ fn default_cleanup_timeout_secs() -> NonZeroU64 {
     DEFAULT_CLEANUP_TIMEOUT_SECS
 }
 
+fn default_http_listen() -> SocketAddr {
+    DEFAULT_HTTP_LISTEN
+}
+
+fn default_alpn_listen() -> SocketAddr {
+    DEFAULT_ALPN_LISTEN
+}
+
 fn default_account_key() -> KeyAlgorithm {
     KeyAlgorithm::ACCOUNT_DEFAULT
 }
@@ -511,6 +680,10 @@ fn default_certificate_key() -> KeyAlgorithm {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
+    use tempfile::TempDir;
+
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../../examples/lers.example.toml");
@@ -548,6 +721,10 @@ kind = "memory"
         );
         assert_eq!(config.renewal.policy(), RenewalPolicy::default());
         assert_eq!(config.daemon.check_interval(), Duration::from_secs(3600));
+        assert_eq!(config.http01_listen(), Some(DEFAULT_HTTP_LISTEN));
+        assert_eq!(config.tls_alpn01_listen(), Some(DEFAULT_ALPN_LISTEN));
+        assert!(config.deploy_hook("reload-nginx").is_some());
+        config.check_files(Path::new("example"))?;
         let mut summary = Vec::new();
         config.describe(&mut summary)?;
         let summary = String::from_utf8_lossy(&summary);
@@ -639,6 +816,103 @@ directory = "letsencrypt-staging"
             "{MINIMAL}{tenant}[[tenant.certificate]]\nname = \"a\"\nsubjects = []\nchallenge = \"http\"\n"
         );
         assert!(invalid(&empty).contains("at least one subject is required"));
+    }
+
+    #[test]
+    fn deploy_hooks_and_webroots_are_checked() {
+        let tenant = "[[tenant]]\nname = \"corp\"\ndirectory = \"pebble\"\n";
+        let hook = "[[deploy_hook]]\nname = \"reload\"\ncommand = \"/bin/true\"\n";
+        assert!(
+            invalid(&format!("{MINIMAL}{hook}{hook}"))
+                .contains("duplicate deploy hook name `reload`")
+        );
+        let unnamed = "[[deploy_hook]]\nname = \"\"\ncommand = \"/bin/true\"\n";
+        assert!(invalid(&format!("{MINIMAL}{unnamed}")).contains("must not be empty"));
+
+        let certificate = "[[tenant.certificate]]\nname = \"a\"\nsubjects = [\"a.example\"]\n";
+        let unknown_hook = format!(
+            "{MINIMAL}{hook}{tenant}{certificate}challenge = \"http\"\ndeploy_hook = \"restart\"\n"
+        );
+        assert!(invalid(&unknown_hook).contains("unknown deploy hook `restart`"));
+        let webroot_over_dns = format!(
+            "{MINIMAL}{tenant}{certificate}challenge = \"dns\"\ndns_provider = \"lab\"\n\
+             webroot = \"/var/www\"\n"
+        );
+        assert!(invalid(&webroot_over_dns).contains("`webroot` applies only to http-01"));
+    }
+
+    #[test]
+    fn standalone_servers_run_only_for_the_certificates_that_need_them() -> Result<(), CliError> {
+        let text = "[daemon]\nstorage = \"/x\"\nhttp_listen = \"127.0.0.1:8080\"\n\
+                    [[tenant]]\nname = \"corp\"\ndirectory = \"pebble\"\n\
+                    [[tenant.certificate]]\nname = \"a\"\nsubjects = [\"a.example\"]\n\
+                    challenge = \"http\"\nwebroot = \"/var/www\"\n";
+        let config = LersConfig::from_toml(text).map_err(|issue| issue.at(Path::new("t")))?;
+        assert_eq!(config.http01_listen(), None, "a webroot needs no server");
+        assert_eq!(config.tls_alpn01_listen(), None);
+
+        let text = text.replace("webroot = \"/var/www\"\n", "");
+        let config = LersConfig::from_toml(&text).map_err(|issue| issue.at(Path::new("t")))?;
+        assert_eq!(
+            config.http01_listen().map(|address| address.to_string()),
+            Some("127.0.0.1:8080".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_files_reports_missing_files() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let bundle = dir.path().join("ca.pem");
+        let missing = dir.path().join("missing");
+        let check = |extra: &str| -> Result<(), CliError> {
+            let text = format!(
+                "{MINIMAL}{extra}[[tenant]]\nname = \"corp\"\ndirectory = \"pebble\"\n\
+                 ca_bundle = \"{}\"\n",
+                bundle.display()
+            );
+            LersConfig::from_toml(&text)
+                .map_err(|issue| issue.at(Path::new("t")))?
+                .check_files(Path::new("t"))
+        };
+        fs::write(&bundle, "not a certificate\n")?;
+        let error = check("")
+            .err()
+            .ok_or("an empty CA bundle should be rejected")?;
+        assert!(matches!(error, CliError::NoCertificate { .. }), "{error:?}");
+
+        let root = rcgen::CertificateParams::new(vec!["ca.example".to_owned()])?
+            .self_signed(&rcgen::KeyPair::generate()?)?;
+        fs::write(&bundle, root.pem())?;
+        check("")?;
+
+        let hook = format!(
+            "[[deploy_hook]]\nname = \"reload\"\ncommand = \"{}\"\n",
+            missing.display()
+        );
+        let error = check(&hook)
+            .err()
+            .ok_or("a missing hook program should be rejected")?;
+        assert!(
+            error.to_string().contains("deploy hook `reload`: program"),
+            "{error}"
+        );
+        // Programs found through PATH are looked up only when the hook runs.
+        check("[[deploy_hook]]\nname = \"reload\"\ncommand = \"true\"\n")?;
+
+        let text = format!(
+            "{MINIMAL}[[tenant]]\nname = \"corp\"\ndirectory = \"pebble\"\n\
+             [[tenant.certificate]]\nname = \"a\"\nsubjects = [\"a.example\"]\n\
+             challenge = \"http\"\nwebroot = \"{}\"\n",
+            missing.display()
+        );
+        let error = LersConfig::from_toml(&text)
+            .map_err(|issue| issue.at(Path::new("t")))?
+            .check_files(Path::new("t"))
+            .err()
+            .ok_or("a missing webroot should be rejected")?;
+        assert!(error.to_string().contains("is not a directory"), "{error}");
+        Ok(())
     }
 
     #[test]

@@ -162,7 +162,8 @@ pub(crate) enum CliError {
         code(lers::challenge::server),
         help(
             "listening on ports below 1024 usually needs root or CAP_NET_BIND_SERVICE, and the \
-             default address [::] needs IPv6; `--webroot` and `--challenge dns` need no listener"
+             default address [::] needs IPv6; HTTP-01 through a webroot and DNS-01 need no \
+             listener"
         )
     )]
     ChallengeServer {
@@ -290,6 +291,38 @@ pub(crate) enum CliError {
     TermsNotAccepted {
         /// URL of the terms.
         terms: Url,
+    },
+
+    /// A tenant's account cannot be registered before the tenant agrees to the CA's terms of
+    /// service.
+    #[error("tenant `{tenant}` has not agreed to the CA's terms of service: {terms}")]
+    #[diagnostic(
+        code(lers::daemon::terms),
+        help("read the terms, then set `terms_of_service = \"agreed\"` in the tenant")
+    )]
+    TenantTermsNotAgreed {
+        /// Tenant name.
+        tenant: AccountId,
+        /// URL of the terms.
+        terms: Url,
+    },
+
+    /// The saved account of a tenant belongs to another CA than the one the tenant names.
+    #[error("account `{account}` belongs to {saved}, but its tenant names {configured}")]
+    #[diagnostic(
+        code(lers::daemon::directory),
+        help(
+            "an account belongs to one CA: set the tenant's `directory` back, or rename the \
+             tenant to register a new account"
+        )
+    )]
+    AccountDirectoryMismatch {
+        /// Account name, which is also the tenant name.
+        account: AccountId,
+        /// URL of the directory the account was registered with.
+        saved: String,
+        /// URL of the directory in the configuration.
+        configured: String,
     },
 
     /// An irreversible action was not confirmed.

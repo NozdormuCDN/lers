@@ -35,6 +35,7 @@ pub(crate) fn reason(reason: RenewalReason) -> &'static str {
         RenewalReason::Expired => "certificate expired",
         RenewalReason::AriWindow => "CA's ARI suggested window",
         RenewalReason::Threshold => "local threshold",
+        RenewalReason::SubjectsChanged => "subjects changed",
         _ => "other reason",
     }
 }

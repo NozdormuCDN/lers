@@ -141,7 +141,8 @@ fn daemon_check_accepts_the_example_config() {
     assert!(run.success, "{}", run.stderr);
     assert!(
         run.stdout.contains(
-            "Configuration is valid (tenants: 2, certificates: 3, DNS provider instances: 1)"
+            "Configuration is valid (tenants: 2, certificates: 3, DNS provider instances: 1, \
+             deploy hooks: 1)"
         ),
         "{}",
         run.stdout

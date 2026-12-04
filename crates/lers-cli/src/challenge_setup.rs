@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use lers_core::SolverSet;
 use lers_dns::DynDnsProvider;
-use lers_proto::ChallengeType;
 use lers_solver::{
     AcmeResolvesServerCert, CleanupReaper, Dns01Solver, Http01Responder, Http01Server,
     Http01Solver, ReaperOptions, TlsAlpn01Server, TlsAlpn01Solver, WebrootSolver,
 };
 use tokio::signal::unix::{self, SignalKind};
 
+use crate::challenge_servers;
 use crate::cli_error::CliError;
 
 /// Default address of the standalone HTTP-01 server: port 80 on every address. Where the system
@@ -117,20 +117,10 @@ impl ChallengeSetup {
     pub(crate) async fn start(&mut self) -> Result<(), CliError> {
         self.server = match self.listener.take() {
             Some(Listener::Http { address, responder }) => Some(StandaloneServer::Http(
-                Http01Server::bind(address, responder)
-                    .await
-                    .map_err(|source| CliError::ChallengeServer {
-                        challenge: ChallengeType::Http01,
-                        source,
-                    })?,
+                challenge_servers::bind_http01(address, &responder).await?,
             )),
             Some(Listener::Alpn { address, resolver }) => Some(StandaloneServer::Alpn(
-                TlsAlpn01Server::bind(address, resolver)
-                    .await
-                    .map_err(|source| CliError::ChallengeServer {
-                        challenge: ChallengeType::TlsAlpn01,
-                        source,
-                    })?,
+                challenge_servers::bind_tls_alpn01(address, resolver).await?,
             )),
             None => return Ok(()),
         };
