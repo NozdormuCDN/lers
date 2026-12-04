@@ -22,6 +22,18 @@ pub(crate) enum KeyType {
     /// RSA 4096.
     #[value(name = "rsa4096")]
     Rsa4096,
+    /// ML-DSA-44 (FIPS 204).
+    #[cfg(feature = "ml-dsa")]
+    #[value(name = "ml-dsa-44")]
+    MlDsa44,
+    /// ML-DSA-65 (FIPS 204).
+    #[cfg(feature = "ml-dsa")]
+    #[value(name = "ml-dsa-65")]
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204).
+    #[cfg(feature = "ml-dsa")]
+    #[value(name = "ml-dsa-87")]
+    MlDsa87,
 }
 
 impl KeyType {
@@ -38,11 +50,18 @@ impl From<KeyType> for KeyAlgorithm {
             KeyType::Rsa2048 => Self::Rsa2048,
             KeyType::Rsa3072 => Self::Rsa3072,
             KeyType::Rsa4096 => Self::Rsa4096,
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa44 => Self::MlDsa44,
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa65 => Self::MlDsa65,
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa87 => Self::MlDsa87,
         }
     }
 }
 
-/// Account key algorithms selectable on the command line.
+/// Account key algorithms selectable on the command line: those with which lers signs ACME
+/// requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AccountKeyType {
     /// ECDSA P-256 (default for account keys).
@@ -123,7 +142,12 @@ mod tests {
             .copied()
             .map(KeyAlgorithm::from)
             .collect();
-        assert_eq!(account_keys, KeyAlgorithm::all());
+        let signing: Vec<KeyAlgorithm> = KeyAlgorithm::all()
+            .iter()
+            .copied()
+            .filter(|algorithm| algorithm.jws_algorithm().is_some())
+            .collect();
+        assert_eq!(account_keys, signing);
     }
 
     #[test]

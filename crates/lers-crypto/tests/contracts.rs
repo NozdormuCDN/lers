@@ -145,14 +145,22 @@ fn defaults_follow_the_key_purpose() {
     );
 }
 
+/// The algorithms of keys that lers signs ACME requests with: every one except ML-DSA.
+fn account_key_algorithms() -> impl Iterator<Item = KeyAlgorithm> {
+    KeyAlgorithm::all()
+        .iter()
+        .copied()
+        .filter(|algorithm| algorithm.jws_algorithm().is_some())
+}
+
 #[test]
-fn jws_signatures_verify_for_every_algorithm() {
+fn jws_signatures_verify_for_every_account_key_algorithm() {
     let account_url = Url::parse("https://ca.example/acme/acct/1").expect("test URL must be valid");
     let target = Url::parse("https://ca.example/acme/new-order").expect("test URL must be valid");
     let nonce = ReplayNonce::try_new("oFvnlFP1wIhRlYS2jTaXbA").expect("test nonce must be valid");
     let payload = base64url::encode(br#"{"identifiers":[]}"#);
 
-    for &algorithm in KeyAlgorithm::all() {
+    for algorithm in account_key_algorithms() {
         let signer = AcmeSigner::generate(algorithm).expect("signer generation must succeed");
         let jws = signer
             .sign_with_kid(&account_url, &nonce, &target, &payload)
@@ -235,7 +243,7 @@ fn key_change_is_signed_by_the_new_key_without_a_nonce() {
     let key_change_url =
         Url::parse("https://ca.example/acme/key-change").expect("test URL must be valid");
 
-    for &algorithm in KeyAlgorithm::all() {
+    for algorithm in account_key_algorithms() {
         let new = AcmeSigner::generate(algorithm).expect("signer generation must succeed");
         let jws = new
             .key_change(&key_change_url, &account_url, old.jwk())

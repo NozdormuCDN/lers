@@ -10,6 +10,11 @@ publish.workspace = true
 name = "lers"
 path = "src/main.rs"
 
+[features]
+# ML-DSA (FIPS 204) certificate keys: `--key-type` and `key_type` accept ml-dsa-44, ml-dsa-65 and
+# ml-dsa-87.
+ml-dsa = ["lers-crypto/ml-dsa"]
+
 [dependencies]
 clap.workspace = true
 lers-core.workspace = true
