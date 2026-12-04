@@ -1,16 +1,10 @@
-use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use lers_core::{AcmeClient, ExternalAccountKey, NewAccountOptions, RetryPolicy, TermsOfService};
-use lers_crypto::{AcmeSigner, KeyAlgorithm, PrivateKeyMaterial};
-use lers_proto::base64url;
-use lers_storage::{AccountStore, StoredAccount};
-use secrecy::SecretSlice;
-use time::OffsetDateTime;
-use url::Url;
-use zeroize::Zeroizing;
+use lers_crypto::KeyAlgorithm;
+use lers_storage::AccountStore;
 
 use crate::account_args::{self, AccountArgs};
 use crate::ca_directory::CaDirectory;
@@ -136,7 +130,7 @@ impl RegisterArgs {
         let external_account = match (self.eab_kid, self.eab_hmac_key_file.as_deref()) {
             (Some(key_id), Some(path)) => Some(ExternalAccountKey {
                 key_id,
-                hmac_key: read_hmac_key(path)?,
+                hmac_key: account_args::read_hmac_key(path)?,
             }),
             _ => None,
         };
@@ -153,15 +147,12 @@ impl RegisterArgs {
                 terms: terms.clone(),
             });
         }
-        let key = PrivateKeyMaterial::generate(self.key_type.into())?;
-        let private_key_pem = key.to_pkcs8_pem();
-        let contact: Vec<Url> = self
-            .contacts
-            .iter()
-            .map(|contact| contact.url().clone())
-            .collect();
         let options = NewAccountOptions {
-            contact: contact.clone(),
+            contact: self
+                .contacts
+                .iter()
+                .map(|contact| contact.url().clone())
+                .collect(),
             terms_of_service: if self.accept_tos {
                 TermsOfService::Agreed
             } else {
@@ -169,17 +160,15 @@ impl RegisterArgs {
             },
             external_account,
         };
-        let client = client
-            .register_account(AcmeSigner::new(key)?, &options)
-            .await?;
-        let account = StoredAccount {
-            directory: self.server.url().clone(),
-            account_url: client.account_url().clone(),
-            contact,
-            private_key_pem,
-            created_at: OffsetDateTime::now_utc(),
-        };
-        store.save_account(id, &account).await?;
+        let client = account_args::register_account(
+            &client,
+            self.server.url(),
+            &store,
+            id,
+            self.key_type.into(),
+            &options,
+        )
+        .await?;
         writeln!(out, "Account `{id}` registered: {}", client.account_url())?;
         writeln!(
             out,
@@ -253,20 +242,4 @@ impl DeactivateArgs {
         )?;
         Ok(())
     }
-}
-
-/// Reads the EAB HMAC key; neither the file content nor the decoded key is left behind in memory
-/// as plaintext.
-fn read_hmac_key(path: &Path) -> Result<SecretSlice<u8>, CliError> {
-    let text = Zeroizing::new(
-        fs::read_to_string(path).map_err(|source| CliError::ReadFile {
-            path: path.to_owned(),
-            source,
-        })?,
-    );
-    let key = base64url::decode(text.trim()).map_err(|source| CliError::InvalidEabKey {
-        path: path.to_owned(),
-        source,
-    })?;
-    Ok(SecretSlice::from(key))
 }
