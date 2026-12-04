@@ -1,0 +1,262 @@
+//! `lers-dns` contract tests: registry construction, the memory provider and the exec provider.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::num::NonZeroU64;
+use std::slice;
+use std::time::{Duration, Instant};
+
+use lers_dns::{
+    ConcurrencyPolicy, DnsError, DnsProvider, DynDnsProvider, ExecDnsConfig, ExecDnsProvider,
+    MemoryDnsProvider, ProviderRegistry, ZoneLocator,
+};
+use lers_proto::{Dns01TxtValue, DnsName, Fqdn};
+use secrecy::{ExposeSecret, SecretString};
+
+/// Cleanup moves handles into background tasks, so they must satisfy these bounds.
+const _: () = {
+    const fn assert_handle<T: Clone + Send + Sync + 'static>() {}
+    assert_handle::<DynDnsProvider>();
+    assert_handle::<MemoryDnsProvider>();
+};
+
+const TEN_SECONDS: NonZeroU64 = NonZeroU64::new(10).unwrap();
+
+/// Checks the calling convention and environment isolation.
+///
+/// The action argument, the `LERS_*` variables, the explicit `PATH` and the credentials must all
+/// be present, while `CARGO_MANIFEST_DIR` from the parent process (always set by `cargo test`)
+/// must not leak in.
+#[cfg(unix)]
+const ENV_CHECK_SCRIPT: &str = r#"
+fail() { echo "$1" >&2; exit 1; }
+[ "$1" = present ] || fail "action=$1"
+[ "$LERS_ACTION" = "$1" ] || fail "LERS_ACTION=$LERS_ACTION"
+[ "$LERS_FQDN" = "$2" ] || fail "LERS_FQDN=$LERS_FQDN"
+[ "$LERS_TXT_VALUE" = "$3" ] || fail "LERS_TXT_VALUE=$LERS_TXT_VALUE"
+[ "$PATH" = /usr/bin:/bin ] || fail "PATH=$PATH"
+[ "$LERS_TEST_TOKEN" = s3cr3t-token ] || fail "explicitly injected credential is missing"
+[ -z "${CARGO_MANIFEST_DIR:-}" ] || fail "parent process environment variable leaked"
+"#;
+
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: inputs are fixed, valid constants"
+)]
+fn challenge_fqdn(domain: &str) -> Fqdn {
+    DnsName::try_new(domain)
+        .expect("test domain must be valid")
+        .acme_challenge_fqdn()
+        .expect("challenge FQDN must be valid")
+}
+
+fn txt_value(byte: u8) -> Dns01TxtValue {
+    Dns01TxtValue::from_digest(&[byte; 32])
+}
+
+fn sh_config(script: &str, timeout_secs: NonZeroU64) -> ExecDnsConfig {
+    ExecDnsConfig {
+        command: "/bin/sh".into(),
+        args: vec!["-c".to_owned(), script.to_owned(), "lers-hook".to_owned()],
+        timeout_secs,
+        env: BTreeMap::from([(
+            "LERS_TEST_TOKEN".to_owned(),
+            SecretString::from("s3cr3t-token"),
+        )]),
+        path: "/usr/bin:/bin".to_owned(),
+        concurrency: ConcurrencyPolicy::default(),
+        propagation_timeout_secs: None,
+    }
+}
+
+#[tokio::test]
+async fn registry_builds_builtin_providers_from_toml() {
+    let registry = ProviderRegistry::with_builtin_providers();
+    let kinds: Vec<&str> = registry.providers().map(|info| info.kind).collect();
+    assert_eq!(
+        kinds,
+        ["exec", "memory"],
+        "built-in providers are listed in name order"
+    );
+
+    let config: toml::Table =
+        toml::from_str(r#"concurrency = "keyed-by-zone""#).expect("TOML must be valid");
+    let provider = registry
+        .build("memory", &config)
+        .expect("memory provider must build from a TOML table");
+    assert_eq!(provider.name(), "memory");
+    assert_eq!(
+        provider.concurrency_policy(),
+        ConcurrencyPolicy::KeyedByZone
+    );
+
+    let fqdn = challenge_fqdn("example.com");
+    let value = txt_value(1);
+    provider
+        .present(&fqdn, &value)
+        .await
+        .expect("publishing must succeed");
+    provider
+        .cleanup(&fqdn, &value)
+        .await
+        .expect("cleanup must succeed");
+}
+
+#[test]
+fn registry_rejects_unknown_kind_and_invalid_config() {
+    let registry = ProviderRegistry::with_builtin_providers();
+
+    let error = registry
+        .build("route53", toml::Table::new())
+        .expect_err("an unregistered kind must be rejected");
+    assert!(
+        matches!(&error, DnsError::UnknownProvider { kind } if kind == "route53"),
+        "{error}"
+    );
+
+    let config: toml::Table = toml::from_str("unexpected = true").expect("TOML must be valid");
+    let error = registry
+        .build("memory", &config)
+        .expect_err("unknown fields must be rejected");
+    assert!(
+        matches!(&error, DnsError::InvalidConfig { kind, .. } if kind == "memory"),
+        "{error}"
+    );
+
+    let config: toml::Table =
+        toml::from_str("command = \"/bin/true\"\ntimeout_secs = 0").expect("TOML must be valid");
+    let error = registry
+        .build("exec", &config)
+        .expect_err("a zero timeout must be rejected at parse time");
+    assert!(
+        matches!(&error, DnsError::InvalidConfig { kind, .. } if kind == "exec"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn memory_provider_tracks_live_records() {
+    let memory = MemoryDnsProvider::new();
+    let provider = DynDnsProvider::new(memory.clone());
+    let fqdn = challenge_fqdn("例子.测试");
+    let (first, second) = (txt_value(1), txt_value(2));
+
+    provider
+        .present(&fqdn, &first)
+        .await
+        .expect("publishing the first value must succeed");
+    provider
+        .present(&fqdn, &second)
+        .await
+        .expect("publishing the second value must succeed");
+    assert_eq!(
+        memory.txt_values(&fqdn).await,
+        [first.clone(), second.clone()],
+        "one FQDN can hold several TXT values (e.g. bare domain and wildcard issued together)"
+    );
+
+    provider
+        .cleanup(&fqdn, &first)
+        .await
+        .expect("cleaning up the first value must succeed");
+    assert_eq!(memory.txt_values(&fqdn).await, slice::from_ref(&second));
+
+    provider
+        .cleanup(&fqdn, &second)
+        .await
+        .expect("cleaning up the second value must succeed");
+    assert!(
+        memory.is_empty().await,
+        "no records should remain after full cleanup"
+    );
+    provider
+        .cleanup(&fqdn, &second)
+        .await
+        .expect("repeated cleanup must be idempotent");
+}
+
+#[test]
+fn exec_config_deserializes_with_safe_defaults() {
+    let config: ExecDnsConfig = toml::from_str(
+        r#"
+command = "/usr/local/bin/dns-hook"
+
+[env]
+CF_API_TOKEN = "token-value"
+"#,
+    )
+    .expect("TOML must be valid");
+    assert_eq!(config.timeout_secs.get(), 60);
+    assert_eq!(config.path, "/usr/local/bin:/usr/bin:/bin");
+    assert_eq!(config.args, Vec::<String>::new());
+    assert_eq!(config.concurrency, ConcurrencyPolicy::Parallel);
+    assert_eq!(config.env["CF_API_TOKEN"].expose_secret(), "token-value");
+}
+
+#[test]
+fn exec_config_debug_redacts_credentials() {
+    let debug = format!("{:?}", sh_config("true", TEN_SECONDS));
+    assert!(
+        !debug.contains("s3cr3t-token"),
+        "Debug output leaked the credential: {debug}"
+    );
+    assert!(
+        debug.contains("LERS_TEST_TOKEN"),
+        "variable names should remain visible: {debug}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_provider_runs_hook_with_isolated_environment() {
+    let provider = ExecDnsProvider::new(sh_config(ENV_CHECK_SCRIPT, TEN_SECONDS));
+    provider
+        .present(&challenge_fqdn("example.com"), &txt_value(7))
+        .await
+        .expect("the script must see only the explicitly injected environment and succeed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_provider_reports_stderr_on_failure() {
+    let provider =
+        ExecDnsProvider::new(sh_config("echo 'zone not found' >&2; exit 3", TEN_SECONDS));
+    let error = provider
+        .cleanup(&challenge_fqdn("example.com"), &txt_value(7))
+        .await
+        .expect_err("a non-zero exit status must be an error");
+    assert!(
+        matches!(
+            &error,
+            DnsError::Provider { message, .. }
+                if message.contains("cleanup") && message.contains("zone not found")
+        ),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_provider_kills_hook_after_timeout() {
+    let provider = ExecDnsProvider::new(sh_config("sleep 30", NonZeroU64::MIN));
+    let started = Instant::now();
+    let error = provider
+        .present(&challenge_fqdn("example.com"), &txt_value(7))
+        .await
+        .expect_err("a timeout must be an error");
+    assert!(
+        matches!(&error, DnsError::Timeout { timeout, .. } if *timeout == Duration::from_secs(1)),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "should return right after the timeout instead of waiting for the script to finish"
+    );
+}
+
+#[tokio::test]
+async fn zone_locator_builds_with_explicit_nameservers() {
+    let locator = ZoneLocator::with_nameservers(&[IpAddr::from([127, 0, 0, 1])])
+        .expect("an explicit resolver must build without any network access");
+    assert_eq!(format!("{locator:?}"), "ZoneLocator { .. }");
+}
