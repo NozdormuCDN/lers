@@ -45,6 +45,9 @@ const MINICA: &str = concat!(
 );
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const POLL_ATTEMPTS: u32 = 120;
+/// Maximum number of requests sent while waiting for Pebble to reject a nonce. At a 15% rejection
+/// rate, all of them pass on the first try with a probability below 10^-28.
+const MAX_NONCE_PROBES: u32 = 400;
 
 /// Transport that trusts only the Pebble minica root certificate.
 fn transport() -> Result<ReqwestTransport, BoxError> {
@@ -295,9 +298,9 @@ async fn pebble_nonce_rejections_are_retried_transparently() -> TestResult {
         account.signer(),
         JwsIdentity::Kid(account.account_url()),
     );
-    // With a 15% rejection rate, all 60 requests pass on the first try with a probability of
-    // about 0.006%.
-    for _ in 0..60 {
+    // Pebble rejects each nonce independently, so any fixed number of requests can pass without a
+    // single rejection. Send requests until one is retried instead.
+    for _ in 0..MAX_NONCE_PROBES {
         let response = account
             .pipeline()
             .post_with_retry_hook(&request, async |event: &RetryEvent<'_>| {
@@ -307,10 +310,13 @@ async fn pebble_nonce_rejections_are_retried_transparently() -> TestResult {
             })
             .await?;
         assert!(response.status().is_success());
+        if retries.load(Ordering::Relaxed) > 0 {
+            return Ok(());
+        }
     }
-    assert!(
-        retries.load(Ordering::Relaxed) > 0,
-        "badNonce re-signing should have been observed"
-    );
-    Ok(())
+    Err(format!(
+        "Pebble rejected none of {MAX_NONCE_PROBES} nonces, so badNonce re-signing was never \
+         exercised; is PEBBLE_WFE_NONCEREJECT set?"
+    )
+    .into())
 }
