@@ -17,7 +17,11 @@
 mod acs3_signer;
 #[cfg(feature = "provider-alidns")]
 mod alibaba_dns_provider;
-#[cfg(any(feature = "provider-cloudflare", feature = "provider-alidns"))]
+#[cfg(any(
+    feature = "provider-cloudflare",
+    feature = "provider-alidns",
+    feature = "provider-dnspod"
+))]
 mod cloud_api;
 #[cfg(feature = "provider-cloudflare")]
 mod cloudflare_dns_provider;
@@ -26,6 +30,8 @@ mod config_deserializer;
 mod config_error;
 mod dns_error;
 mod dns_provider;
+#[cfg(feature = "provider-dnspod")]
+mod dnspod_dns_provider;
 mod dyn_dns_provider;
 #[cfg(feature = "provider-exec")]
 mod exec_dns_provider;
@@ -34,8 +40,10 @@ mod memory_dns_provider;
 mod propagation;
 mod provider_config;
 mod provider_registry;
-#[cfg(feature = "provider-alidns")]
+#[cfg(any(feature = "provider-alidns", feature = "provider-dnspod"))]
 mod request_signing;
+#[cfg(feature = "provider-dnspod")]
+mod tc3_signer;
 mod zone_locator;
 
 #[cfg(feature = "provider-alidns")]
@@ -46,6 +54,8 @@ pub use concurrency_policy::ConcurrencyPolicy;
 pub use config_error::ConfigError;
 pub use dns_error::DnsError;
 pub use dns_provider::DnsProvider;
+#[cfg(feature = "provider-dnspod")]
+pub use dnspod_dns_provider::{DnspodDnsConfig, DnspodDnsProvider};
 pub use dyn_dns_provider::DynDnsProvider;
 #[cfg(feature = "provider-exec")]
 pub use exec_dns_provider::{ExecDnsConfig, ExecDnsProvider};

@@ -25,6 +25,17 @@ provider-alidns = [
   "tokio/time",
 ]
 
+# DNSPod (Tencent Cloud): API 3.0 with a SecretId and SecretKey and the TC3-HMAC-SHA256 signature.
+provider-dnspod = [
+  "dep:aws-lc-rs",
+  "dep:http",
+  "dep:lers-http",
+  "dep:serde_json",
+  "dep:time",
+  "dep:tracing",
+  "tokio/time",
+]
+
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }
 hickory-resolver.workspace = true
@@ -59,6 +70,10 @@ required-features = ["provider-cloudflare"]
 [[test]]
 name = "alidns"
 required-features = ["provider-alidns"]
+
+[[test]]
+name = "dnspod"
+required-features = ["provider-dnspod"]
 
 [lints]
 workspace = true

@@ -8,6 +8,7 @@ use http::Method;
 use zeroize::Zeroizing;
 
 /// SHA-256 of an empty body, in hex.
+#[cfg(feature = "provider-alidns")]
 pub(crate) const EMPTY_BODY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -98,7 +99,10 @@ mod tests {
 
     #[test]
     fn hashes_match_known_answers() {
-        assert_eq!(sha256_hex(b""), EMPTY_BODY_SHA256);
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
         // RFC 4231, test case 2.
         assert_eq!(
             hex(&*hmac_sha256(b"Jefe", b"what do ya want for nothing?")),

@@ -75,6 +75,8 @@ impl ProviderRegistry {
         let registry = registry.register::<crate::cloudflare_dns_provider::CloudflareDnsProvider>();
         #[cfg(feature = "provider-alidns")]
         let registry = registry.register::<crate::alibaba_dns_provider::AlibabaDnsProvider>();
+        #[cfg(feature = "provider-dnspod")]
+        let registry = registry.register::<crate::dnspod_dns_provider::DnspodDnsProvider>();
         registry
     }
 

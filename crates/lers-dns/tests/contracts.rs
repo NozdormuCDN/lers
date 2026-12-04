@@ -85,6 +85,8 @@ async fn registry_builds_builtin_providers_from_toml() {
         "alidns",
         #[cfg(feature = "provider-cloudflare")]
         "cloudflare",
+        #[cfg(feature = "provider-dnspod")]
+        "dnspod",
         "exec",
         "memory",
     ];

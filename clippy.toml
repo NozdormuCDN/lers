@@ -21,6 +21,8 @@ doc-valid-idents = [
     "DNSPod",
     "OpenAPI",
     "Punycode",
+    "SecretId",
+    "SecretKey",
     "PKCS",
     "TypeState",
 ]

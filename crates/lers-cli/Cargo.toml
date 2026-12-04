@@ -14,7 +14,12 @@ path = "src/main.rs"
 clap.workspace = true
 lers-core.workspace = true
 lers-crypto.workspace = true
-lers-dns = { workspace = true, features = ["default", "provider-alidns", "provider-cloudflare"] }
+lers-dns = { workspace = true, features = [
+  "default",
+  "provider-alidns",
+  "provider-cloudflare",
+  "provider-dnspod",
+] }
 lers-proto.workspace = true
 lers-solver.workspace = true
 lers-storage.workspace = true
