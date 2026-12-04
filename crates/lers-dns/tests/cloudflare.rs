@@ -449,7 +449,7 @@ fn the_registry_builds_the_provider_from_toml() -> TestResult {
     assert_eq!(provider.name(), "cloudflare");
     let propagation = provider.propagation();
     assert_eq!(propagation.ttl, 300);
-    assert_eq!(propagation.timeout, Duration::from_secs(600));
+    assert_eq!(propagation.timeout, Duration::from_mins(10));
     assert!(!format!("{provider:?}").contains(TOKEN));
     Ok(())
 }

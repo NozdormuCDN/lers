@@ -223,8 +223,23 @@ pub(crate) fn txt_matches(content: &str, value: &Dns01TxtValue) -> bool {
     unquote_txt(content) == value.as_str()
 }
 
+/// Returns the name of `fqdn` relative to `zone`: the host record, or `@` for the apex. Returns
+/// `None` if `fqdn` is not in `zone`.
+#[cfg(feature = "provider-alidns")]
+pub(crate) fn host_record(fqdn: &Fqdn, zone: &Fqdn) -> Option<String> {
+    if fqdn == zone {
+        return Some("@".to_owned());
+    }
+    fqdn.as_str()
+        .strip_suffix(zone.as_str())?
+        .strip_suffix('.')
+        .filter(|record| !record.is_empty())
+        .map(str::to_owned)
+}
+
 /// Checks that an identifier from an API response or from the configuration can go into a URL
 /// path as it is.
+#[cfg(feature = "provider-cloudflare")]
 pub(crate) fn path_segment<'a>(id: &'a str, what: &str) -> Result<&'a str, CallError> {
     if !id.is_empty()
         && id
@@ -383,6 +398,20 @@ mod tests {
         assert_eq!(unquote_txt("\""), "\"");
     }
 
+    #[cfg(feature = "provider-alidns")]
+    #[test]
+    fn host_records_are_relative_to_the_zone() {
+        let zone = fqdn("example.com");
+        assert_eq!(
+            host_record(&fqdn("_acme-challenge.www.example.com"), &zone).as_deref(),
+            Some("_acme-challenge.www")
+        );
+        assert_eq!(host_record(&zone, &zone).as_deref(), Some("@"));
+        assert_eq!(host_record(&fqdn("notexample.com"), &zone), None);
+        assert_eq!(host_record(&fqdn("example.org"), &zone), None);
+    }
+
+    #[cfg(feature = "provider-cloudflare")]
     #[test]
     fn path_segments_reject_separators() {
         assert!(path_segment("023e105f4ecef8ad9ca31a8372d0c353", "zone ID").is_ok());

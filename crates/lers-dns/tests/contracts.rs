@@ -81,6 +81,8 @@ async fn registry_builds_builtin_providers_from_toml() {
     let registry = ProviderRegistry::with_builtin_providers();
     let kinds: Vec<&str> = registry.providers().map(|info| info.kind).collect();
     let expected = [
+        #[cfg(feature = "provider-alidns")]
+        "alidns",
         #[cfg(feature = "provider-cloudflare")]
         "cloudflare",
         "exec",

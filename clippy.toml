@@ -14,10 +14,12 @@ disallowed-methods = [
 
 doc-valid-idents = [
     "..",
+    "AccessKey",
     "ClientHello",
     "CertID",
     "CertifiedKey",
     "DNSPod",
+    "OpenAPI",
     "Punycode",
     "PKCS",
     "TypeState",

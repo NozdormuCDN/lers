@@ -1113,6 +1113,7 @@ dependencies = [
 name = "lers-dns"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "hickory-resolver",
  "http",
  "lers-http",
@@ -1122,6 +1123,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "toml",
  "tracing",

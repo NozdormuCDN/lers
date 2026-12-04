@@ -13,7 +13,11 @@
 //! This crate never reads process environment variables: every instance receives its credentials
 //! through an explicit `Config` struct.
 
-#[cfg(feature = "provider-cloudflare")]
+#[cfg(feature = "provider-alidns")]
+mod acs3_signer;
+#[cfg(feature = "provider-alidns")]
+mod alibaba_dns_provider;
+#[cfg(any(feature = "provider-cloudflare", feature = "provider-alidns"))]
 mod cloud_api;
 #[cfg(feature = "provider-cloudflare")]
 mod cloudflare_dns_provider;
@@ -30,8 +34,12 @@ mod memory_dns_provider;
 mod propagation;
 mod provider_config;
 mod provider_registry;
+#[cfg(feature = "provider-alidns")]
+mod request_signing;
 mod zone_locator;
 
+#[cfg(feature = "provider-alidns")]
+pub use alibaba_dns_provider::{AlibabaDnsConfig, AlibabaDnsProvider};
 #[cfg(feature = "provider-cloudflare")]
 pub use cloudflare_dns_provider::{CloudflareDnsConfig, CloudflareDnsProvider};
 pub use concurrency_policy::ConcurrencyPolicy;
