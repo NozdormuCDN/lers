@@ -20,7 +20,8 @@ pub(crate) enum ChallengeKind {
     Dns01,
 }
 
-/// The challenge type does not fit the certificate subjects or the DNS provider setting.
+/// The challenge type does not fit the certificate subjects or an option meant for another
+/// challenge type.
 #[derive(Debug, Error)]
 pub(crate) enum ChallengeMismatch {
     /// Wildcards can only be validated with dns-01: the CA/Browser Forum Baseline Requirements
@@ -30,9 +31,24 @@ pub(crate) enum ChallengeMismatch {
     /// IP addresses cannot be validated with dns-01 (RFC 8738 §7).
     #[error("IP address `{0}` cannot be validated with dns-01; use http-01 or tls-alpn-01")]
     IpRequiresHttpOrAlpn(SubjectId),
-    /// Only dns-01 needs a DNS provider.
-    #[error("only dns-01 needs a DNS provider, but the challenge type is {0}")]
-    UnusedDnsProvider(ChallengeType),
+    /// The selected challenge type needs an option that is missing.
+    #[error("{challenge} requires `{option}`")]
+    MissingOption {
+        /// The missing option as the user would write it, such as `--dns-provider`.
+        option: &'static str,
+        /// The selected challenge type.
+        challenge: ChallengeType,
+    },
+    /// The option configures another challenge type than the selected one.
+    #[error("`{option}` applies only to {applies_to}, but the challenge type is {challenge}")]
+    UnusedOption {
+        /// The option as the user wrote it, such as `--webroot`.
+        option: &'static str,
+        /// The challenge type the option configures.
+        applies_to: ChallengeType,
+        /// The selected challenge type.
+        challenge: ChallengeType,
+    },
 }
 
 impl ChallengeKind {
@@ -64,10 +80,20 @@ impl ChallengeKind {
         Ok(())
     }
 
-    /// Checks that no DNS provider is given when none is needed.
-    pub(crate) fn check_dns_provider(self, has_provider: bool) -> Result<(), ChallengeMismatch> {
-        if has_provider && self != Self::Dns01 {
-            return Err(ChallengeMismatch::UnusedDnsProvider(self.challenge_type()));
+    /// Checks that `option`, which configures the `applies_to` challenge type, is not given for
+    /// another challenge type.
+    pub(crate) fn check_option(
+        self,
+        option: &'static str,
+        applies_to: Self,
+        given: bool,
+    ) -> Result<(), ChallengeMismatch> {
+        if given && self != applies_to {
+            return Err(ChallengeMismatch::UnusedOption {
+                option,
+                applies_to: applies_to.challenge_type(),
+                challenge: self.challenge_type(),
+            });
         }
         Ok(())
     }
@@ -102,14 +128,21 @@ mod tests {
     }
 
     #[test]
-    fn only_dns_accepts_a_provider() {
-        assert!(ChallengeKind::Dns01.check_dns_provider(true).is_ok());
-        assert!(ChallengeKind::Http01.check_dns_provider(false).is_ok());
+    fn options_apply_only_to_their_challenge_type() {
+        let dns = ChallengeKind::Dns01;
+        assert!(dns.check_option("dns_provider", dns, true).is_ok());
+        assert!(
+            ChallengeKind::Http01
+                .check_option("dns_provider", dns, false)
+                .is_ok()
+        );
         assert!(matches!(
-            ChallengeKind::TlsAlpn01.check_dns_provider(true),
-            Err(ChallengeMismatch::UnusedDnsProvider(
-                ChallengeType::TlsAlpn01
-            ))
+            ChallengeKind::TlsAlpn01.check_option("--webroot", ChallengeKind::Http01, true),
+            Err(ChallengeMismatch::UnusedOption {
+                option: "--webroot",
+                applies_to: ChallengeType::Http01,
+                challenge: ChallengeType::TlsAlpn01,
+            })
         ));
     }
 }

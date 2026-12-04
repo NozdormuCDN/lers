@@ -12,10 +12,12 @@ that path: it reuses valid authorizations, validates the rest concurrently, hono
 and handles certificate profiles, ARI `replaces` and alternate chains. The Pebble end-to-end
 tests issue and renew certificates through it and validate all three challenge types: DNS-01
 through Pebble's test DNS server, HTTP-01 and TLS-ALPN-01 against the standalone servers in
-`lers-solver`. In the CLI, `cert issue`, issuing due renewals and `account key-rollover` print
-their plan and then stop with a "not implemented yet" error (see the roadmap below). The daemon
-already loads stored certificates into `CertWatch` channels for hot reload, schedules renewal
-checks and reloads its configuration on SIGHUP.
+`lers-solver`. In the CLI, `cert issue` obtains a certificate through the built-in HTTP-01
+server, a webroot, the built-in TLS-ALPN-01 listener or a DNS provider and saves it to the storage
+directory, and `cert inspect --remote` shows the certificate a TLS server presents. Issuing due
+renewals and `account key-rollover` still stop with a "not implemented yet" error (see the roadmap
+below). The daemon already loads stored certificates into `CertWatch` channels for hot reload,
+schedules renewal checks and reloads its configuration on SIGHUP.
 
 ## Workspace
 
@@ -74,15 +76,16 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo deny check                           # cargo-deny 0.20.2
 ```
 
-The end-to-end tests run against [Pebble](https://github.com/letsencrypt/pebble). Pebble rejects
-15% of nonces, so the tests also exercise the `badNonce` retry path:
+The end-to-end tests of the library and of the `lers` binary run against
+[Pebble](https://github.com/letsencrypt/pebble). Pebble rejects 15% of nonces, so the tests also
+exercise the `badNonce` retry path:
 
 ```sh
 docker compose -f docker-compose.pebble.yml up -d
 mkdir -p crates/lers-core/tests/fixtures
 docker compose -f docker-compose.pebble.yml cp \
     pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
-cargo test -p lers-core --test pebble -- --ignored
+cargo test -p lers-core -p lers-cli --test pebble -- --ignored
 docker compose -f docker-compose.pebble.yml down
 ```
 
@@ -95,8 +98,8 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 
 ## Roadmap
 
-- Complete issuance and renewal in the CLI and daemon, including ARI-driven renewal and account
-  key rollover.
+- Renewal in the CLI and daemon, including ARI-driven renewal; initial issuance in the daemon;
+  account key rollover.
 - Post-quantum certificates: ML-DSA keys and Merkle Tree Certificates, including landmark-relative
   certificates (draft-ietf-plants-merkle-tree-certs). Let's Encrypt aims to make MTCs generally
   available in early February 2027.

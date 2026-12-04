@@ -1,10 +1,12 @@
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use lers_core::CoreError;
+use lers_core::{CoreError, IssueError};
 use lers_crypto::CryptoError;
 use lers_dns::DnsError;
-use lers_proto::ProtoError;
+use lers_proto::{ChallengeType, ProtoError};
+use lers_solver::SolverError;
 use lers_storage::{AccountId, CertName, StorageError};
 use miette::Diagnostic;
 use thiserror::Error;
@@ -100,7 +102,7 @@ pub(crate) enum CliError {
         source: DnsError,
     },
 
-    /// The challenge type does not fit the certificate subjects or the DNS provider setting.
+    /// The challenge type does not fit the certificate subjects or an option.
     #[error(transparent)]
     #[diagnostic(code(lers::challenge::mismatch))]
     ChallengeMismatch(#[from] ChallengeMismatch),
@@ -138,6 +140,98 @@ pub(crate) enum CliError {
         name: CertName,
     },
 
+    /// No certificate subject was given.
+    #[error("at least one `--domain` is required")]
+    #[diagnostic(code(lers::cert::subjects))]
+    NoSubjects,
+
+    /// A certificate with this name is already stored.
+    #[error("certificate `{name}` already exists")]
+    #[diagnostic(
+        code(lers::cert::exists),
+        help("`lers cert inspect` shows it; add `--force` to issue a replacement anyway")
+    )]
+    CertificateExists {
+        /// Certificate name.
+        name: CertName,
+    },
+
+    /// A standalone challenge server could not start.
+    #[error("failed to start the {challenge} challenge server")]
+    #[diagnostic(
+        code(lers::challenge::server),
+        help(
+            "listening on ports below 1024 usually needs root or CAP_NET_BIND_SERVICE, and the \
+             default address [::] needs IPv6; `--webroot` and `--challenge dns` need no listener"
+        )
+    )]
+    ChallengeServer {
+        /// Challenge type the server answers.
+        challenge: ChallengeType,
+        /// Underlying error.
+        #[source]
+        source: SolverError,
+    },
+
+    /// The webroot given for HTTP-01 is not a directory.
+    #[error("webroot `{}` is not a directory", .path.display())]
+    #[diagnostic(
+        code(lers::challenge::webroot),
+        help("pass the document root that the web server serves for these domains")
+    )]
+    WebrootNotFound {
+        /// The given path.
+        path: PathBuf,
+    },
+
+    /// A signal interrupted the issuance.
+    #[error("interrupted before the certificate was issued")]
+    #[diagnostic(code(lers::interrupted))]
+    Interrupted,
+
+    /// Issuing a certificate failed.
+    #[error("failed to issue certificate `{name}`")]
+    #[diagnostic(code(lers::issue))]
+    Issue {
+        /// Certificate name.
+        name: CertName,
+        /// Underlying error, which carries the CA's problem document when there is one.
+        #[source]
+        source: Box<IssueError>,
+    },
+
+    /// Connecting to a TLS server failed.
+    #[error("failed to connect to {address}")]
+    #[diagnostic(code(lers::remote::connect))]
+    RemoteConnect {
+        /// `HOST:PORT` of the server.
+        address: String,
+        /// Underlying error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// The TLS handshake with a server failed.
+    #[error("TLS handshake with {address} failed")]
+    #[diagnostic(code(lers::remote::handshake))]
+    RemoteHandshake {
+        /// `HOST:PORT` of the server.
+        address: String,
+        /// Underlying error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// A TLS server did not complete the handshake in time.
+    #[error("{address} did not complete the TLS handshake within {timeout:?}")]
+    #[diagnostic(code(lers::remote::timeout))]
+    RemoteTimeout {
+        /// `HOST:PORT` of the server.
+        address: String,
+        /// The time allowed.
+        timeout: Duration,
+    },
+
     /// The CA requires agreement to its terms of service.
     #[error("the CA requires agreement to its terms of service: {terms}")]
     #[diagnostic(
@@ -159,16 +253,13 @@ pub(crate) enum CliError {
 
     /// A planned feature that is not implemented yet.
     #[error("{feature} is not implemented yet")]
-    #[diagnostic(
-        code(lers::not_yet_implemented),
-        help(
-            "planned for a future release; lers currently covers the protocol, cryptography, \
-             challenge solving, storage and the daemon skeleton"
-        )
-    )]
+    #[diagnostic(code(lers::not_yet_implemented))]
     NotYetImplemented {
         /// Feature name.
         feature: &'static str,
+        /// What to do until the feature is implemented, if anything.
+        #[help]
+        workaround: Option<&'static str>,
     },
 
     /// Installing the signal handlers failed.

@@ -4,7 +4,7 @@
 //! docker compose -f docker-compose.pebble.yml up -d
 //! docker compose -f docker-compose.pebble.yml cp \
 //!     pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
-//! cargo test -p lers-core --test pebble -- --ignored
+//! cargo test -p lers-core -p lers-cli --test pebble -- --ignored
 //! ```
 //!
 //! Pebble starts with `PEBBLE_WFE_NONCEREJECT=15` and rejects 15% of nonces at random, so these

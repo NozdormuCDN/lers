@@ -230,6 +230,7 @@ impl KeyRolloverArgs {
         )?;
         Err(CliError::NotYetImplemented {
             feature: "account key rollover",
+            workaround: None,
         })
     }
 }
