@@ -7,18 +7,25 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 lers-crypto.workspace = true
 lers-dns.workspace = true
 lers-proto.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 lers-dns = { workspace = true, features = ["provider-memory"] }
 rustls-pki-types.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 x509-parser.workspace = true
 
 [lints]

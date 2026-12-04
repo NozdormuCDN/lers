@@ -1,3 +1,6 @@
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lers_crypto::CryptoError;
@@ -37,6 +40,25 @@ pub enum SolverError {
     /// Further reads and writes are refused to avoid observing inconsistent data.
     #[error("challenge response table lock is poisoned, refusing further reads and writes")]
     PoisonedTable,
+    /// A standalone challenge server could not listen on its address.
+    #[error("failed to listen on {address}")]
+    Bind {
+        /// Address the server tried to listen on.
+        address: SocketAddr,
+        /// Underlying error, for example that the address is in use or that the port needs
+        /// privileges.
+        #[source]
+        source: io::Error,
+    },
+    /// A challenge file or directory under the webroot could not be written or removed.
+    #[error("webroot I/O failed for {}", path.display())]
+    WebrootIo {
+        /// The file or directory.
+        path: PathBuf,
+        /// Underlying error.
+        #[source]
+        source: io::Error,
+    },
     /// DNS provider error.
     #[error(transparent)]
     Dns(#[from] DnsError),
