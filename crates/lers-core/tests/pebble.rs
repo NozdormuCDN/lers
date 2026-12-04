@@ -8,26 +8,26 @@
 //! ```
 //!
 //! Pebble starts with `PEBBLE_WFE_NONCEREJECT=15` and rejects 15% of nonces at random, so these
-//! tests also exercise the `badNonce` re-signing path. DNS-01 records are published through the
-//! pebble-challtestsrv management interface.
+//! tests also exercise the `badNonce` re-signing path. Certificates are issued with
+//! [`Issuer`], which publishes DNS-01 records through the pebble-challtestsrv management interface
+//! and honors Pebble's `Retry-After` values of 3 seconds for authorizations and 5 seconds for
+//! orders.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use http::Request;
 use http::header::CONTENT_TYPE;
 use lers_core::{
-    AccountBound, AcmeClient, BoxError, CertWatch, HttpTransport, JwsIdentity, NewAccountOptions,
-    OrderFlow, Pending, PendingProgress, ProcessingProgress, ReqwestTransport, RetryEvent,
-    RetryPolicy, RetryVerdict, SignedRequest, TermsOfService, TransportOptions, TrustAnchors,
+    AccountBound, AcmeClient, BoxError, CertWatch, HttpTransport, IssueEvent, IssueOptions,
+    IssueRequest, Issuer, JwsIdentity, NewAccountOptions, ReplacesOmitted, ReqwestTransport,
+    RetryEvent, RetryPolicy, RetryVerdict, SignedRequest, SolverSet, TermsOfService,
+    TransportOptions, TrustAnchors,
 };
-use lers_crypto::{AcmeSigner, CsrBuilder, KeyAlgorithm, PrivateKeyMaterial};
-use lers_dns::{DnsError, DnsProvider, DynDnsProvider};
-use lers_proto::{
-    AccountStatus, AcmeErrorCode, Authorization, AuthorizationStatus, ChallengeType, Dns01TxtValue,
-    Fqdn, NewOrder, RevocationReason, SubjectId,
-};
+use lers_crypto::{AcmeSigner, KeyAlgorithm, PrivateKeyMaterial};
+use lers_dns::{ConcurrencyPolicy, DnsError, DnsProvider, DynDnsProvider};
+use lers_proto::{AccountStatus, AcmeErrorCode, Dns01TxtValue, Fqdn, RevocationReason, SubjectId};
 use lers_solver::{CleanupReaper, Dns01Solver, ReaperOptions};
 use lers_storage::{CertName, CertificateBundle};
 use rustls_pki_types::CertificateDer;
@@ -43,8 +43,6 @@ const MINICA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/pebble.minica.pem"
 );
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const POLL_ATTEMPTS: u32 = 120;
 /// Maximum number of requests sent while waiting for Pebble to reject a nonce. At a 15% rejection
 /// rate, all of them pass on the first try with a probability below 10^-28.
 const MAX_NONCE_PROBES: u32 = 400;
@@ -113,6 +111,12 @@ impl DnsProvider for ChallTestSrv {
         "challtestsrv"
     }
 
+    /// `clear-txt` removes every value of a name, and the apex domain and its wildcard share one
+    /// `_acme-challenge` name, so one cleanup would remove the other's record.
+    fn concurrency_policy(&self) -> ConcurrencyPolicy {
+        ConcurrencyPolicy::GlobalSerial
+    }
+
     async fn present(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
         self.call(
             "set-txt",
@@ -127,93 +131,37 @@ impl DnsProvider for ChallTestSrv {
     }
 }
 
-/// Polls until the authorization matching `target` (same identifier and wildcard flag) is valid.
-async fn wait_for_authorization(order: &OrderFlow<Pending>, target: &Authorization) -> TestResult {
-    for _ in 0..POLL_ATTEMPTS {
-        let current = order
-            .authorizations()
-            .await?
-            .into_iter()
-            .find(|authorization| {
-                authorization.identifier == target.identifier
-                    && authorization.wildcard == target.wildcard
-            })
-            .ok_or("authorization not found in the order")?;
-        match current.status {
-            AuthorizationStatus::Valid => return Ok(()),
-            AuthorizationStatus::Pending => tokio::time::sleep(POLL_INTERVAL).await,
-            status => return Err(format!("authorization failed ({status:?}): {current:?}").into()),
-        }
-    }
-    Err("timed out awaiting the authorization".into())
-}
-
-/// Completes an order with DNS-01 and returns the issued certificate chain and private key.
-async fn issue(
-    account: &AcmeClient<AccountBound>,
-    subjects: &[SubjectId],
-) -> Result<CertificateBundle, BoxError> {
-    let order = account
-        .new_order(&NewOrder {
-            identifiers: subjects.to_vec(),
-            ..NewOrder::default()
-        })
-        .await?;
-
-    let reaper = CleanupReaper::spawn(ReaperOptions::default());
+/// Builds an issuer that validates every identifier with DNS-01 through pebble-challtestsrv.
+fn issuer(account: AcmeClient<AccountBound>, reaper: &CleanupReaper) -> Result<Issuer, BoxError> {
     let solver = Dns01Solver::new(
         DynDnsProvider::new(ChallTestSrv {
             transport: transport()?,
         }),
         reaper.clone(),
     );
-    for authorization in order.authorizations().await? {
-        let (challenge_url, context) =
-            order.challenge_context(&authorization, &ChallengeType::Dns01)?;
-        // The apex domain and the wildcard share one `_acme-challenge` record name, so they are
-        // validated one at a time: each lease is released once its authorization is valid.
-        lers_solver::with_challenge(&solver, &context, async |_| -> TestResult {
-            order.respond_to_challenge(&challenge_url).await?;
-            wait_for_authorization(&order, &authorization).await
-        })
-        .await??;
-    }
-    reaper.flush().await;
+    Ok(
+        Issuer::new(account, SolverSet::new().with_solver(solver)).with_options(IssueOptions {
+            timeout: Duration::from_mins(2),
+            poll_interval: Duration::from_millis(250),
+            max_poll_interval: Duration::from_secs(1),
+            ..IssueOptions::default()
+        }),
+    )
+}
 
-    let order = match order.refresh().await? {
-        PendingProgress::Ready(order) => order,
-        PendingProgress::Pending(order) => {
-            return Err(format!(
-                "order is still pending after all authorizations became valid: {:?}",
-                order.order()
-            )
-            .into());
-        }
-    };
-    let csr = CsrBuilder::new(subjects[0].clone())
-        .subject(subjects[1].clone())
-        .key_algorithm(KeyAlgorithm::EcP384)
-        .build()?;
-    let mut progress = order.finalize(&csr).await?;
-    let mut attempts = 0;
-    let order = loop {
-        match progress {
-            ProcessingProgress::Valid(order) => break order,
-            ProcessingProgress::Processing(order) if attempts < POLL_ATTEMPTS => {
-                attempts += 1;
-                tokio::time::sleep(POLL_INTERVAL).await;
-                progress = order.refresh().await?;
-            }
-            ProcessingProgress::Processing(_) => return Err("timed out awaiting issuance".into()),
-        }
-    };
-    let chain = order.download_certificate().await?;
+/// Returns a fresh domain name, so tests never share authorizations or orders.
+fn unique_domain() -> Result<String, BoxError> {
+    Ok(format!(
+        "lers-{:016x}.example.test",
+        lers_crypto::secure_random_u64()?
+    ))
+}
 
-    Ok(CertificateBundle::try_new(
-        CertName::from_subject(&subjects[0]),
-        chain,
-        csr.private_key().to_pkcs8_pem(),
-    )?)
+/// Returns the subjects of a bundle's certificate, sorted.
+fn sorted_subjects(bundle: &CertificateBundle) -> Vec<SubjectId> {
+    let mut subjects = bundle.metadata().subjects.clone();
+    subjects.sort_by_key(ToString::to_string);
+    subjects
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -234,20 +182,31 @@ async fn pebble_issues_publishes_revokes_and_deactivates() -> TestResult {
     .await?;
     assert_eq!(restored.account().status, AccountStatus::Valid);
 
-    let name = format!(
-        "lers-{:016x}.example.test",
-        lers_crypto::secure_random_u64()?
-    );
-    let subjects = vec![
-        SubjectId::try_new(&name)?,
-        SubjectId::try_new(&format!("*.{name}"))?,
-    ];
-    let bundle = issue(&account, &subjects).await?;
-    let mut issued = bundle.metadata().subjects.clone();
-    issued.sort_by_key(ToString::to_string);
-    let mut expected = subjects.clone();
+    let reaper = CleanupReaper::spawn(ReaperOptions::default());
+    let domain = unique_domain()?;
+    let apex = SubjectId::try_new(&domain)?;
+    let wildcard = SubjectId::try_new(&format!("*.{domain}"))?;
+    // Pebble picks a random profile for orders without one, so request it explicitly.
+    let certificate = issuer(account.clone(), &reaper)?
+        .issue(
+            IssueRequest::new(apex.clone())
+                .subject(wildcard.clone())
+                .key_algorithm(KeyAlgorithm::EcP384)
+                .profile("shortlived"),
+        )
+        .await?;
+    reaper.flush().await;
+    assert_eq!(certificate.order.profile.as_deref(), Some("shortlived"));
+    let bundle = certificate.into_bundle(CertName::from_subject(&apex))?;
+    let mut expected = vec![apex, wildcard];
     expected.sort_by_key(ToString::to_string);
-    assert_eq!(issued, expected);
+    assert_eq!(sorted_subjects(&bundle), expected);
+    // RFC 5280 validity periods include both notBefore and notAfter, so Pebble's six-day profile
+    // ends one second short of six days after notBefore.
+    assert_eq!(
+        bundle.metadata().lifetime() + time::Duration::SECOND,
+        time::Duration::days(6)
+    );
 
     let watch = CertWatch::new();
     let subscriber = watch.subscribe();
@@ -284,6 +243,57 @@ async fn pebble_issues_publishes_revokes_and_deactivates() -> TestResult {
 
     let deactivated = account.deactivate_account().await?;
     assert_eq!(deactivated.status, AccountStatus::Deactivated);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Pebble: docker compose -f docker-compose.pebble.yml up -d"]
+async fn pebble_renewals_name_the_replaced_certificate() -> TestResult {
+    let account_key = PrivateKeyMaterial::generate(KeyAlgorithm::EcP256)?.to_pkcs8_pem();
+    let reaper = CleanupReaper::spawn(ReaperOptions::default());
+    let issuer = issuer(register(&account_key).await?, &reaper)?;
+    let apex = SubjectId::try_new(&unique_domain()?)?;
+    let request = || IssueRequest::new(apex.clone()).profile("default");
+
+    let original = issuer
+        .issue(request())
+        .await?
+        .into_bundle(CertName::from_subject(&apex))?;
+    assert_eq!(
+        original.metadata().lifetime() + time::Duration::SECOND,
+        time::Duration::days(90)
+    );
+    let cert_id = original
+        .metadata()
+        .ari_cert_id
+        .clone()
+        .ok_or("Pebble-issued certificates should have an AKI to compute the ARI CertID")?;
+
+    let renewed = issuer.issue(request().replaces(cert_id.clone())).await?;
+    assert_eq!(renewed.order.replaces.as_ref(), Some(&cert_id));
+
+    // Pebble marked the original as replaced once the renewal was issued, so it answers a second
+    // replacement with `alreadyReplaced` and the issuer orders again without `replaces`.
+    let omitted = Mutex::new(Vec::new());
+    let reissued = issuer
+        .issue_with_events(
+            request().replaces(cert_id),
+            async |event: &IssueEvent<'_>| {
+                if let IssueEvent::ReplacesOmitted { reason } = event {
+                    omitted
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(*reason);
+                }
+            },
+        )
+        .await?;
+    reaper.flush().await;
+    assert_eq!(reissued.order.replaces, None);
+    assert_eq!(
+        omitted.into_inner().unwrap_or_else(PoisonError::into_inner),
+        [ReplacesOmitted::AlreadyReplaced]
+    );
     Ok(())
 }
 

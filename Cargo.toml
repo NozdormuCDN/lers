@@ -37,6 +37,7 @@ url = { version = "2.5.9", features = ["serde"] }
 
 # Async runtime, serialization and errors
 base64 = "0.23.1"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"

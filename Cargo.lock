@@ -1059,6 +1059,7 @@ dependencies = [
 name = "lers-core"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "http",
  "lers-crypto",
  "lers-dns",
@@ -1078,6 +1079,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "x509-parser",
 ]
 
 [[package]]

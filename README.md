@@ -7,11 +7,13 @@ is configured explicitly, so one process can serve many accounts and CAs.
 
 **Status: early development.** The library crates cover the whole issuance path: account
 registration, orders, DNS-01 / HTTP-01 / TLS-ALPN-01 challenges, finalization, download, ARI,
-revocation and account deactivation. The Pebble end-to-end test runs that path with DNS-01. In
-the CLI, `cert issue`, issuing due renewals and `account key-rollover` print their plan and then
-stop with a "not implemented yet" error (see the roadmap below). The daemon already loads stored
-certificates into `CertWatch` channels for hot reload, schedules renewal checks and reloads its
-configuration on SIGHUP.
+revocation and account deactivation. The `Issuer` engine in `lers-core` drives one order along
+that path: it reuses valid authorizations, validates the rest concurrently, honors `Retry-After`,
+and handles certificate profiles, ARI `replaces` and alternate chains. The Pebble end-to-end
+tests issue and renew certificates through it with DNS-01. In the CLI, `cert issue`, issuing due
+renewals and `account key-rollover` print their plan and then stop with a "not implemented yet"
+error (see the roadmap below). The daemon already loads stored certificates into `CertWatch`
+channels for hot reload, schedules renewal checks and reloads its configuration on SIGHUP.
 
 ## Workspace
 
@@ -22,7 +24,7 @@ configuration on SIGHUP.
 | `lers-dns` | `DnsProvider` trait, provider registry, built-in `memory` and `exec` providers, propagation checks |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation |
 | `lers-storage` | `AccountStore` / `CertStore` traits, `MemoryStore` and the atomic `FsStore` |
-| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, nonce handling and retries, renewal policy, `CertWatch` hot reload |
+| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, `CertWatch` hot reload |
 | `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands |
 
 The CLI configuration format is documented in [`examples/lers.example.toml`](examples/lers.example.toml).
@@ -89,8 +91,6 @@ docker compose -f docker-compose.pebble.yml down
 - Post-quantum certificates: ML-DSA keys and Merkle Tree Certificates, including landmark-relative
   certificates (draft-ietf-plants-merkle-tree-certs). Let's Encrypt aims to make MTCs generally
   available in early February 2027.
-- Check a requested ACME profile against the CA's advertised profiles before ordering
-  (draft-ietf-acme-profiles).
 - Keep DNS provider credentials in secret types end to end. Today they pass through
   `toml::Table` / `serde_json::Value` while providers are built.
 - Cloud DNS providers.
