@@ -1,0 +1,96 @@
+# lers
+
+`lers` is an ACME (RFC 8555) certificate lifecycle engine and client written in Rust. It is
+inspired by [lego](https://github.com/go-acme/lego) but is not a port: protocol states are
+typestates, inputs are parsed into validated newtypes, secrets are zeroized, and every tenant
+is configured explicitly, so one process can serve many accounts and CAs.
+
+**Status: Phase 1 (foundation).** The library crates cover the whole issuance path: account
+registration, orders, DNS-01 / HTTP-01 / TLS-ALPN-01 challenges, finalization, download, ARI,
+revocation and account deactivation. The Pebble end-to-end test runs that path with DNS-01. In
+the CLI, `cert issue`, issuing due renewals and `account key-rollover` print their plan and then
+stop with a "not implemented yet" error; they arrive in Phase 2. The daemon already loads stored
+certificates into `CertWatch` channels for hot reload, schedules renewal checks and reloads its
+configuration on SIGHUP.
+
+## Workspace
+
+| Crate | Purpose |
+|---|---|
+| `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI) |
+| `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates |
+| `lers-dns` | `DnsProvider` trait, provider registry, built-in `memory` and `exec` providers, propagation checks |
+| `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation |
+| `lers-storage` | `AccountStore` / `CertStore` traits, `MemoryStore` and the atomic `FsStore` |
+| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, nonce handling and retries, renewal policy, `CertWatch` hot reload |
+| `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands |
+
+The CLI configuration format is documented in [`examples/lers.example.toml`](examples/lers.example.toml).
+The CLI and `FsStore` support Unix only, because they rely on POSIX permission bits, atomic
+renames and Unix signals.
+
+## Security baseline
+
+- aws-lc-rs is the only cryptography backend. `cargo deny` bans `openssl`, `openssl-sys`,
+  `native-tls`, `rsa` (RUSTSEC-2023-0071), `ring` and `rustls-pemfile`.
+- Private keys, PEM buffers, HMAC keys and credentials live in `zeroize` / `secrecy` types, and
+  their `Debug` output is redacted.
+- Library crates never read environment variables; all configuration is passed in explicitly.
+  Clippy's `disallowed-methods` enforces this.
+- `unsafe_code` is forbidden workspace-wide. `FsStore` creates private key files with mode
+  `0o600` from the start, so there is no window in which they are readable by others.
+- Library crates use `thiserror`; only the CLI uses `miette`.
+
+## Key defaults
+
+| Key | Default | Why |
+|---|---|---|
+| Account key | ECDSA P-256 (`ec-p256`, ES256) | RFC 8555 §6.2 requires every ACME server to implement ES256 |
+| Certificate key | ECDSA P-384 (`ec-p384`) | [Let's Encrypt recommends](https://letsencrypt.org/2026/12/03/crypto-algorithms) defaulting to 384-bit ECDSA, or 3072-bit RSA (`rsa3072`) when RSA is needed |
+
+`ec-p256`, `ed25519`, `rsa2048` and `rsa4096` are also available. CA support for Ed25519
+certificate keys varies.
+
+## Development gates
+
+CI (`.github/workflows/ci.yml`) runs exactly these commands with toolchain 1.99.0 (pinned in
+`rust-toolchain.toml`) and `RUSTFLAGS="-D warnings"`. Each one must pass with zero warnings:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy -p lers-dns --all-targets --no-default-features -- -D warnings
+cargo clippy -p lers-dns --all-targets --no-default-features --features provider-memory -- -D warnings
+cargo clippy -p lers-dns --all-targets --no-default-features --features provider-exec -- -D warnings
+cargo test --workspace --all-features      # on Linux and macOS
+cargo run --bin lers -- --help
+cargo run --bin lers -- daemon --help
+cargo run --bin lers -- daemon --check -c examples/lers.example.toml
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo deny check                           # cargo-deny 0.20.2
+```
+
+The end-to-end tests run against [Pebble](https://github.com/letsencrypt/pebble). Pebble rejects
+15% of nonces, so the tests also exercise the `badNonce` retry path:
+
+```sh
+docker compose -f docker-compose.pebble.yml up -d
+mkdir -p crates/lers-core/tests/fixtures
+docker compose -f docker-compose.pebble.yml cp \
+    pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
+cargo test -p lers-core --test pebble -- --ignored
+docker compose -f docker-compose.pebble.yml down
+```
+
+## Roadmap (Phase 2)
+
+- Complete issuance and renewal in the CLI and daemon, including ARI-driven renewal and account
+  key rollover.
+- Post-quantum certificates: ML-DSA keys and Merkle Tree Certificates, including landmark-relative
+  certificates (draft-ietf-plants-merkle-tree-certs). Let's Encrypt aims to make MTCs generally
+  available in early February 2027.
+- Check a requested ACME profile against the CA's advertised profiles before ordering
+  (draft-ietf-acme-profiles).
+- Keep DNS provider credentials in secret types end to end. Today they pass through
+  `toml::Table` / `serde_json::Value` while providers are built.
+- Cloud DNS providers.
