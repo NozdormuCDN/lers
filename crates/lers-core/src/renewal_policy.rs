@@ -1,0 +1,117 @@
+use lers_proto::{RenewalInfo, SuggestedWindow};
+use lers_storage::CertMetadata;
+use time::{Duration, OffsetDateTime};
+
+/// Whether to consult the ARI suggested window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AriUsage {
+    /// The ARI window takes precedence whenever one is available.
+    #[default]
+    Prefer,
+    /// Only the local threshold is used.
+    Ignore,
+}
+
+/// Renewal decision policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenewalPolicy {
+    /// Remaining-validity percentage that triggers renewal when no ARI window is usable.
+    ///
+    /// Renewal is due once the remaining validity drops below this percentage of the total
+    /// validity period. Defaults to 33.
+    pub remaining_percent: u8,
+    /// Explicit renewal lead time before expiry; takes precedence over the percentage when set.
+    pub renew_before: Option<Duration>,
+    /// Whether to consult ARI.
+    pub ari: AriUsage,
+}
+
+impl Default for RenewalPolicy {
+    fn default() -> Self {
+        Self {
+            remaining_percent: 33,
+            renew_before: None,
+            ari: AriUsage::Prefer,
+        }
+    }
+}
+
+/// Outcome of a renewal decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RenewalDecision {
+    /// Renew immediately.
+    RenewNow {
+        /// Reason for the decision.
+        reason: RenewalReason,
+    },
+    /// Do not renew yet; renew after `at`.
+    RenewAt {
+        /// Scheduled renewal time.
+        at: OffsetDateTime,
+        /// Reason for the decision.
+        reason: RenewalReason,
+    },
+}
+
+/// Reason behind a renewal decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RenewalReason {
+    /// The certificate has expired.
+    Expired,
+    /// The CA's ARI suggested window.
+    AriWindow,
+    /// The local threshold.
+    Threshold,
+}
+
+impl RenewalPolicy {
+    /// Decides whether renewal is needed.
+    ///
+    /// With an ARI window, picks a renewal time uniformly within it per RFC 9773 §4.2, with
+    /// `entropy` determining the exact point so that large numbers of clients spread out their
+    /// requests; an invalid window (end before start) falls back to the local threshold.
+    #[must_use]
+    pub fn decide(
+        &self,
+        metadata: &CertMetadata,
+        renewal_info: Option<&RenewalInfo>,
+        now: OffsetDateTime,
+        entropy: u64,
+    ) -> RenewalDecision {
+        if metadata.not_after <= now {
+            return RenewalDecision::RenewNow {
+                reason: RenewalReason::Expired,
+            };
+        }
+        if self.ari == AriUsage::Prefer
+            && let Some(info) = renewal_info
+            && let Some(at) = pick_in_window(&info.suggested_window, entropy)
+        {
+            return schedule(at, now, RenewalReason::AriWindow);
+        }
+        let lead = self.renew_before.unwrap_or_else(|| {
+            metadata.lifetime() * i32::from(self.remaining_percent.min(100)) / 100
+        });
+        schedule(metadata.not_after - lead, now, RenewalReason::Threshold)
+    }
+}
+
+fn schedule(at: OffsetDateTime, now: OffsetDateTime, reason: RenewalReason) -> RenewalDecision {
+    if at <= now {
+        RenewalDecision::RenewNow { reason }
+    } else {
+        RenewalDecision::RenewAt { at, reason }
+    }
+}
+
+fn pick_in_window(window: &SuggestedWindow, entropy: u64) -> Option<OffsetDateTime> {
+    let span = window.end - window.start;
+    if span.is_negative() {
+        return None;
+    }
+    let span_nanos = u64::try_from(span.whole_nanoseconds()).ok()?;
+    let offset = entropy.checked_rem(span_nanos).unwrap_or(0);
+    Some(window.start + Duration::nanoseconds(i64::try_from(offset).ok()?))
+}

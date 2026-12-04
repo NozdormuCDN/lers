@@ -1,0 +1,50 @@
+# Pebble test CA: `docker compose -f docker-compose.pebble.yml up -d`.
+#
+# - pebble: the ACME server (https://localhost:14000/dir), with its management interface on 15000.
+# - pebble-challtestsrv: a programmable DNS / HTTP-01 / TLS-ALPN-01 challenge server with its
+#   management interface on 8055. Pebble resolves DNS through it (`-dnsserver`), and the
+#   integration tests publish TXT records through its management interface.
+#
+# Pebble's HTTPS certificate is issued by minica. Copy the root certificate out with:
+#   docker compose -f docker-compose.pebble.yml cp \
+#     pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
+#
+# Both images are pinned to release 2.10.3 by digest (the registry's index digest for that tag).
+# When bumping, update the tag and the digest together.
+
+name: lers-pebble
+
+services:
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    command: -config /test/config/pebble-config.json -strict -dnsserver 10.30.50.3:8053
+    environment:
+      # Skip the random sleep before validation to speed up tests.
+      PEBBLE_VA_NOSLEEP: "1"
+      # Reject 15% of nonces at random so the client's badNonce re-sign path is always exercised.
+      PEBBLE_WFE_NONCEREJECT: "15"
+    ports:
+      - "14000:14000"
+      - "15000:15000"
+    networks:
+      acmenet:
+        ipv4_address: 10.30.50.2
+    depends_on:
+      - challtestsrv
+
+  challtestsrv:
+    image: ghcr.io/letsencrypt/pebble-challtestsrv:2.10.3@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c
+    command: -defaultIPv6 "" -defaultIPv4 10.30.50.3
+    ports:
+      - "8055:8055"
+    networks:
+      acmenet:
+        ipv4_address: 10.30.50.3
+
+networks:
+  acmenet:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 10.30.50.0/24
