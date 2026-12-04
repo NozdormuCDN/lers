@@ -157,13 +157,13 @@ pub(crate) enum CliError {
         action: &'static str,
     },
 
-    /// A feature planned for a later phase.
+    /// A planned feature that is not implemented yet.
     #[error("{feature} is not implemented yet")]
     #[diagnostic(
         code(lers::not_yet_implemented),
         help(
-            "planned for Phase 2; Phase 1 covers the protocol, cryptography, challenge solving, \
-             storage and the daemon skeleton"
+            "planned for a future release; lers currently covers the protocol, cryptography, \
+             challenge solving, storage and the daemon skeleton"
         )
     )]
     NotYetImplemented {
