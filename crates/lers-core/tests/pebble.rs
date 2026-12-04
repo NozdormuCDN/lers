@@ -28,10 +28,10 @@ use std::time::Duration;
 use http::Request;
 use http::header::CONTENT_TYPE;
 use lers_core::{
-    AccountBound, AcmeClient, BoxError, CertWatch, HttpTransport, IssueEvent, IssueOptions,
-    IssueRequest, IssuedCertificate, Issuer, JwsIdentity, NewAccountOptions, ReplacesOmitted,
-    ReqwestTransport, RetryEvent, RetryPolicy, RetryVerdict, SignedRequest, SolverSet,
-    TermsOfService, TransportOptions, TrustAnchors,
+    AccountBound, AcmeClient, BoxError, CertWatch, CoreError, HttpTransport, IssueEvent,
+    IssueOptions, IssueRequest, IssuedCertificate, Issuer, JwsIdentity, NewAccountOptions,
+    ReplacesOmitted, ReqwestTransport, RetryEvent, RetryPolicy, RetryVerdict, SignedRequest,
+    SolverSet, TermsOfService, TransportOptions, TrustAnchors,
 };
 use lers_crypto::{AcmeSigner, KeyAlgorithm, PrivateKeyMaterial};
 use lers_dns::{ConcurrencyPolicy, DnsError, DnsProvider, DynDnsProvider};
@@ -325,6 +325,45 @@ async fn pebble_issues_publishes_revokes_and_deactivates() -> TestResult {
         "{revoked_again:?}"
     );
 
+    let deactivated = account.deactivate_account().await?;
+    assert_eq!(deactivated.status, AccountStatus::Deactivated);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Pebble: docker compose -f docker-compose.pebble.yml up -d"]
+async fn pebble_rolls_over_the_account_key_and_updates_the_contact() -> TestResult {
+    let signer = |pem| -> Result<AcmeSigner, BoxError> {
+        Ok(AcmeSigner::new(PrivateKeyMaterial::from_pkcs8_pem(pem)?)?)
+    };
+    let old_key = PrivateKeyMaterial::generate(KeyAlgorithm::EcP256)?.to_pkcs8_pem();
+    let mut account = register(&old_key).await?;
+    let contact = [Url::parse("mailto:pki@example.com")?];
+    assert_eq!(account.update_contact(&contact).await?.contact, contact);
+
+    let account_url = account.account_url().clone();
+    let new_key = PrivateKeyMaterial::generate(KeyAlgorithm::EcP384)?.to_pkcs8_pem();
+    let account = account.rollover_key(signer(&new_key)?).await?;
+
+    let client = AcmeClient::connect(
+        transport()?,
+        &Url::parse(DIRECTORY)?,
+        RetryPolicy::default(),
+    )
+    .await?;
+    let stale = client
+        .restore_account(signer(&old_key)?, account_url.clone())
+        .await;
+    assert!(
+        matches!(stale, Err(CoreError::Acme { .. })),
+        "the old key must stop working: {stale:?}"
+    );
+    let restored = client
+        .restore_account(signer(&new_key)?, account_url)
+        .await?;
+    assert_eq!(restored.account().contact, contact);
+
+    // The client the rollover returned signs with the new key.
     let deactivated = account.deactivate_account().await?;
     assert_eq!(deactivated.status, AccountStatus::Deactivated);
     Ok(())
