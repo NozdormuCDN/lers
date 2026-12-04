@@ -343,14 +343,27 @@ mod fs_store {
 
         let certificate = store.certificate_path(bundle.name());
         assert_eq!(
-            mode_of(&certificate.join("privkey.pem")),
+            store.private_key_path(bundle.name()),
+            certificate.join("privkey.pem")
+        );
+        assert_eq!(
+            store.chain_path(bundle.name()),
+            certificate.join("fullchain.pem")
+        );
+        assert_eq!(
+            mode_of(&store.private_key_path(bundle.name())),
             0o600,
             "certificate private key must be 0o600"
         );
         assert_eq!(
-            mode_of(&certificate.join("fullchain.pem")) & !0o644,
+            mode_of(&store.chain_path(bundle.name())) & !0o644,
             0,
             "certificate chain must be at most 0o644"
+        );
+        assert_eq!(
+            fs::read_to_string(store.chain_path(bundle.name()))
+                .expect("the chain must be readable"),
+            bundle.chain_pem()
         );
         let account_dir = store.account_path(&id);
         assert_eq!(

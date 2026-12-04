@@ -77,6 +77,20 @@ impl FsStore {
         self.certificate_dir(name).current_link()
     }
 
+    /// Returns the certificate chain file of the current version
+    /// (`certificates/<name>/current/fullchain.pem`): the leaf first, then the intermediates.
+    #[must_use]
+    pub fn chain_path(&self, name: &CertName) -> PathBuf {
+        self.certificate_path(name).join(CHAIN_FILE)
+    }
+
+    /// Returns the private key file of the current version
+    /// (`certificates/<name>/current/privkey.pem`), in PKCS#8 PEM.
+    #[must_use]
+    pub fn private_key_path(&self, name: &CertName) -> PathBuf {
+        self.certificate_path(name).join(PRIVATE_KEY_FILE)
+    }
+
     /// Returns the current version directory of an account (`accounts/<id>/current`).
     #[must_use]
     pub fn account_path(&self, id: &AccountId) -> PathBuf {
