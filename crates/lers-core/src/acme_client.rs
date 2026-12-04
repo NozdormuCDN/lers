@@ -62,9 +62,10 @@ pub struct RenewalInfoResponse {
 
 /// Typestate ACME client.
 ///
-/// - `AcmeClient<Unregistered>`: can only read the directory and register or restore accounts;
-/// - `AcmeClient<AccountBound>`: can place orders, revoke certificates, query ARI and deactivate
-///   the account.
+/// - `AcmeClient<Unregistered>`: can only read the directory, query ARI and register or restore
+///   accounts;
+/// - `AcmeClient<AccountBound>`: can also place orders, revoke certificates and deactivate the
+///   account.
 ///
 /// One `Unregistered` client can bind any number of accounts, which share the connection pool
 /// and the nonce pool, so it suits multi-tenant use.
@@ -104,6 +105,37 @@ impl<S: ClientState, T: HttpTransport> AcmeClient<S, T> {
     #[must_use]
     pub fn pipeline(&self) -> &TransportPipeline<T> {
         &self.pipeline
+    }
+
+    /// Fetches the ARI renewal window (RFC 9773).
+    ///
+    /// The request is an unauthenticated GET (RFC 9773 §4.1), so a client without an account can
+    /// fetch the window too, for example to inspect a certificate that another client manages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::UnsupportedEndpoint`] if the CA does not support ARI.
+    pub async fn fetch_renewal_info(
+        &self,
+        cert_id: &AriCertId,
+    ) -> Result<RenewalInfoResponse, CoreError> {
+        let unsupported = || CoreError::UnsupportedEndpoint {
+            endpoint: "renewalInfo",
+        };
+        let mut url = self
+            .directory()
+            .renewal_info
+            .clone()
+            .ok_or_else(unsupported)?;
+        url.path_segments_mut()
+            .map_err(|()| unsupported())?
+            .pop_if_empty()
+            .push(cert_id.as_str());
+        let response = self.pipeline.get(&url).await?;
+        Ok(RenewalInfoResponse {
+            renewal_info: response.json("ARI renewal info")?,
+            retry_after: response.retry_after(),
+        })
     }
 }
 
@@ -261,34 +293,6 @@ impl<T: HttpTransport> AcmeClient<AccountBound, T> {
         self.post_json(&self.directory().revoke_cert, &payload)
             .await?;
         Ok(())
-    }
-
-    /// Fetches the ARI renewal window (RFC 9773).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::UnsupportedEndpoint`] if the CA does not support ARI.
-    pub async fn fetch_renewal_info(
-        &self,
-        cert_id: &AriCertId,
-    ) -> Result<RenewalInfoResponse, CoreError> {
-        let unsupported = || CoreError::UnsupportedEndpoint {
-            endpoint: "renewalInfo",
-        };
-        let mut url = self
-            .directory()
-            .renewal_info
-            .clone()
-            .ok_or_else(unsupported)?;
-        url.path_segments_mut()
-            .map_err(|()| unsupported())?
-            .pop_if_empty()
-            .push(cert_id.as_str());
-        let response = self.pipeline.get(&url).await?;
-        Ok(RenewalInfoResponse {
-            renewal_info: response.json("ARI renewal info")?,
-            retry_after: response.retry_after(),
-        })
     }
 
     /// Deactivates the account (RFC 8555 §7.3.6).
