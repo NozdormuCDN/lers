@@ -1,0 +1,172 @@
+use std::io::{self, IsTerminal, Write};
+
+use clap::{Parser, Subcommand};
+
+use crate::account_command::AccountCommand;
+use crate::cert_command::CertCommand;
+use crate::cli_error::CliError;
+use crate::daemon_command::DaemonArgs;
+use crate::dns_command::DnsCommand;
+use crate::log_level::LogLevel;
+
+/// Certificate lifecycle engine based on ACME (RFC 8555)
+///
+/// Every setting comes from command-line arguments and explicitly named files; no environment
+/// variables are read.
+#[derive(Debug, Parser)]
+#[command(name = "lers", version, propagate_version = true)]
+pub(crate) struct Cli {
+    /// Log level; logs are written to standard error
+    #[arg(long, global = true, value_enum, value_name = "LEVEL", default_value_t = LogLevel::Info)]
+    log_level: LogLevel,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Issue, renew, revoke and inspect certificates
+    #[command(subcommand)]
+    Cert(CertCommand),
+    /// Register, query and deactivate ACME accounts
+    #[command(subcommand)]
+    Account(AccountCommand),
+    /// Inspect DNS providers
+    #[command(subcommand)]
+    Dns(DnsCommand),
+    /// Run as a daemon from a configuration file: schedule renewals and hot-reload certificates
+    Daemon(DaemonArgs),
+}
+
+impl Cli {
+    /// Installs the global tracing subscriber, which writes to standard error.
+    pub(crate) fn init_tracing(&self) {
+        tracing_subscriber::fmt()
+            .with_max_level(self.log_level.as_tracing())
+            .with_writer(io::stderr)
+            .with_ansi(io::stderr().is_terminal())
+            .with_target(false)
+            .init();
+    }
+
+    /// Runs the subcommand and writes its results to `out`.
+    pub(crate) async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
+        match self.command {
+            Command::Cert(command) => command.run(out).await,
+            Command::Account(command) => command.run(out).await,
+            Command::Dns(command) => command.run(out),
+            Command::Daemon(args) => args.run(out).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("lers").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn command_tree_passes_clap_debug_assertions() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn issue_accepts_repeated_typed_domains() {
+        let cli = parse(&[
+            "cert",
+            "issue",
+            "-d",
+            "example.com",
+            "-d",
+            "*.example.com",
+            "--challenge",
+            "dns",
+            "--dns-provider",
+            "exec",
+            "--key-type",
+            "ec-p384",
+            "--profile",
+            "tlsserver",
+        ]);
+        assert!(cli.is_ok(), "{cli:?}");
+    }
+
+    #[test]
+    fn issue_rejects_malformed_domains_at_parse_time() {
+        let error = parse(&["cert", "issue", "-d", "exa mple.com"]).err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::ValueValidation)
+        );
+    }
+
+    #[test]
+    fn dns_challenge_requires_a_provider() {
+        let error = parse(&["cert", "issue", "-d", "example.com", "--challenge", "dns"]).err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+    }
+
+    #[test]
+    fn renew_days_conflicts_with_ari() {
+        let error = parse(&["cert", "renew", "--days", "30", "--ari"]).err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::ArgumentConflict)
+        );
+        let error = parse(&["cert", "renew", "--days", "0"]).err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::ValueValidation)
+        );
+    }
+
+    #[test]
+    fn eab_flags_must_be_given_together() {
+        let error = parse(&["account", "register", "--eab-kid", "kid-1"]).err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        let cli = parse(&[
+            "account",
+            "register",
+            "--eab-kid",
+            "kid-1",
+            "--eab-hmac-key-file",
+            "eab.key",
+            "--server",
+            "letsencrypt-staging",
+            "-m",
+            "ops@example.com",
+            "--accept-tos",
+        ]);
+        assert!(cli.is_ok(), "{cli:?}");
+    }
+
+    #[test]
+    fn server_must_be_an_alias_or_https_url() {
+        let error = parse(&["account", "register", "--server", "http://ca.example/dir"]).err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::ValueValidation)
+        );
+    }
+
+    #[test]
+    fn hostile_account_names_are_rejected() {
+        let error = parse(&["account", "info", "--account", "../etc"]).err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::ValueValidation)
+        );
+    }
+}

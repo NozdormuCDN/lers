@@ -1,0 +1,90 @@
+# Example lers daemon configuration. Validate it with `lers daemon --check -c lers.toml`, then run
+# `lers daemon -c lers.toml`.
+#
+# - lers reads no environment variables: every setting and credential is written here or comes
+#   from a file referenced here.
+# - If this file contains credentials, set its mode to 0600; otherwise the daemon warns at startup.
+# - A certificate name is the name of its subdirectory in the storage directory and must be unique
+#   across all tenants.
+
+[daemon]
+# Storage directory for certificates and accounts.
+storage = "/var/lib/lers"
+# Maximum interval between two renewal checks, in seconds.
+check_interval_secs = 3600
+# Timeout for cleaning up challenge records in the background, in seconds.
+cleanup_timeout_secs = 120
+
+[renewal]
+# Without a usable ARI window, renew once the remaining validity drops below this percentage of the
+# total lifetime (1 to 99).
+remaining_percent = 33
+# Alternatively, renew a fixed number of days before expiry; this takes precedence over the
+# percentage:
+# renew_before_days = 30
+# prefer: use the CA's ARI suggested window (RFC 9773) when available; ignore: use only the local
+# threshold.
+ari = "prefer"
+
+# DNS provider instances. See `lers dns list` for the possible `kind` values; `config` is passed to
+# the provider.
+[[dns_provider]]
+name = "corp-dns"
+kind = "exec"
+
+[dns_provider.config]
+# Calling convention: <command> <args...> present|cleanup <fqdn> <value>
+command = "/usr/local/libexec/lers/dns-hook"
+args = ["--zone", "example.com"]
+timeout_secs = 60
+# One of parallel, keyed-by-zone or global-serial.
+concurrency = "keyed-by-zone"
+propagation_timeout_secs = 300
+
+# Environment variables for the script. The child process starts with an empty environment that
+# holds only PATH, LERS_ACTION, LERS_FQDN, LERS_TXT_VALUE and the variables declared here; the
+# values are kept as SecretString and redacted in debug output.
+[dns_provider.config.env]
+DNS_API_TOKEN = "replace-me"
+
+# Each tenant has its own ACME account; the tenant name is also the account name in the storage
+# directory.
+[[tenant]]
+name = "corp"
+directory = "letsencrypt-staging"
+contact = ["mailto:ops@example.com"]
+terms_of_service = "agreed"
+# Account key algorithm. Defaults to ec-p256 because RFC 8555 §6.2 requires every server to
+# implement ES256.
+account_key = "ec-p256"
+
+[[tenant.certificate]]
+name = "www.example.com"
+subjects = ["www.example.com", "example.com"]
+challenge = "http-01"
+# Certificate key algorithm. Defaults to ec-p384, following Let's Encrypt's recommendation of
+# 2026-12-03; rsa3072 is the recommended RSA size.
+key_type = "ec-p384"
+
+[[tenant.certificate]]
+name = "_.example.com"
+subjects = ["*.example.com"]
+challenge = "dns-01"
+dns_provider = "corp-dns"
+key_type = "ec-p384"
+
+[[tenant]]
+name = "partner"
+directory = "https://acme.partner-ca.example/directory"
+contact = ["pki@partner.example"]
+terms_of_service = "agreed"
+# For CAs that require External Account Binding (EAB): keep the HMAC key in a separate file, not
+# in this configuration.
+eab = { key_id = "kid-123", hmac_key_file = "/etc/lers/partner.eab" }
+
+[[tenant.certificate]]
+name = "api.partner.example"
+subjects = ["api.partner.example"]
+challenge = "tls-alpn-01"
+# ACME profile name (draft-ietf-acme-profiles); the CA advertises the valid names in its directory.
+profile = "tlsserver"
