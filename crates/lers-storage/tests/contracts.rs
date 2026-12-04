@@ -82,6 +82,10 @@ fn bundle(name: &str, serial: &[u8], not_before_unix: i64) -> CertificateBundle 
     .expect("certificate must be valid")
 }
 
+/// New key of an unfinished key rollover, for [`account`].
+const PENDING_KEY_PEM: &str =
+    "-----BEGIN PRIVATE KEY-----\nUEVORElORy1TRUNSRVQ\n-----END PRIVATE KEY-----\n";
+
 #[expect(
     clippy::expect_used,
     reason = "test helper: all arguments are fixed, valid constants"
@@ -94,6 +98,7 @@ fn account() -> StoredAccount {
         private_key_pem: SecretString::from(
             "-----BEGIN PRIVATE KEY-----\nTUFURVJJQUwtU0VDUkVU\n-----END PRIVATE KEY-----\n",
         ),
+        pending_private_key_pem: None,
         created_at: OffsetDateTime::from_unix_timestamp(NOT_BEFORE_UNIX)
             .expect("timestamp must be valid"),
     }
@@ -176,7 +181,10 @@ fn names_are_safe_path_components() {
 #[test]
 fn debug_output_never_contains_private_keys() {
     let bundle = bundle("example.com", &[0x01], NOT_BEFORE_UNIX);
-    let account = account();
+    let account = StoredAccount {
+        pending_private_key_pem: Some(SecretString::from(PENDING_KEY_PEM)),
+        ..account()
+    };
     for debug in [
         format!("{bundle:?}"),
         format!("{account:?}"),
@@ -189,6 +197,10 @@ fn debug_output_never_contains_private_keys() {
         assert!(
             !debug.contains("TUFURVJJQUwtU0VDUkVU"),
             "Debug leaked the private key: {debug}"
+        );
+        assert!(
+            !debug.contains("UEVORElORy1TRUNSRVQ"),
+            "Debug leaked the pending private key: {debug}"
         );
     }
 }
@@ -291,11 +303,11 @@ mod fs_store {
 
     use lers_storage::{
         AccountId, AccountStore, CertName, CertStore, FsStore, RenewalState, RenewalStateStore,
-        StorageError,
+        StorageError, StoredAccount,
     };
-    use secrecy::ExposeSecret;
+    use secrecy::{ExposeSecret, SecretString};
 
-    use super::{NINETY_DAYS, NOT_BEFORE_UNIX, account, bundle, renewal_state};
+    use super::{NINETY_DAYS, NOT_BEFORE_UNIX, PENDING_KEY_PEM, account, bundle, renewal_state};
 
     #[expect(
         clippy::expect_used,
@@ -440,6 +452,54 @@ mod fs_store {
             account().private_key_pem.expose_secret()
         );
         assert_eq!(loaded.created_at, account().created_at);
+    }
+
+    #[tokio::test]
+    async fn pending_rollover_keys_are_kept_privately_until_cleared() {
+        let root = tempfile::tempdir().expect("temporary directory must be created");
+        let store = FsStore::new(root.path());
+        let id = AccountId::try_new("default").expect("ID must be valid");
+        let rolling_over = StoredAccount {
+            pending_private_key_pem: Some(SecretString::from(PENDING_KEY_PEM)),
+            ..account()
+        };
+        store
+            .save_account(&id, &rolling_over)
+            .await
+            .expect("saving the account must succeed");
+        let loaded = store
+            .load_account(&id)
+            .await
+            .expect("loading must succeed")
+            .expect("account must exist");
+        assert_eq!(
+            loaded
+                .pending_private_key_pem
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some(PENDING_KEY_PEM)
+        );
+        assert_eq!(
+            mode_of(&store.account_path(&id).join("pending-account.key")),
+            0o600,
+            "the pending account key must be 0o600"
+        );
+
+        store
+            .save_account(&id, &account())
+            .await
+            .expect("saving the account must succeed");
+        let loaded = store
+            .load_account(&id)
+            .await
+            .expect("loading must succeed")
+            .expect("account must exist");
+        assert!(loaded.pending_private_key_pem.is_none());
+        assert_eq!(
+            entries(&store.account_path(&id)),
+            BTreeSet::from(["account.json".to_owned(), "account.key".to_owned()]),
+            "a cleared pending key must not be left in the current version"
+        );
     }
 
     #[tokio::test]

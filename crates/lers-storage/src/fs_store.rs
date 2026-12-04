@@ -24,6 +24,7 @@ const ACCOUNTS: &str = "accounts";
 const CERTIFICATES: &str = "certificates";
 const ACCOUNT_FILE: &str = "account.json";
 const ACCOUNT_KEY_FILE: &str = "account.key";
+const PENDING_ACCOUNT_KEY_FILE: &str = "pending-account.key";
 const CHAIN_FILE: &str = "fullchain.pem";
 const PRIVATE_KEY_FILE: &str = "privkey.pem";
 const RENEWAL_STATE_FILE: &str = "renewal.json";
@@ -34,7 +35,8 @@ const RENEWAL_STATE_FILE: &str = "renewal.json";
 /// <root>/
 /// ├── accounts/<account>/current -> versions/<version>/    dir 0o700
 /// │                                 ├── account.json           0o600
-/// │                                 └── account.key            0o600
+/// │                                 ├── account.key            0o600
+/// │                                 └── pending-account.key    0o600, during a key rollover
 /// └── certificates/<cert>/                                 dir 0o755
 ///     ├── current -> versions/<version>/
 ///     │              ├── fullchain.pem                         0o644
@@ -113,7 +115,8 @@ impl FsStore {
     }
 }
 
-/// Contents of `account.json`; the private key is stored separately in `account.key`.
+/// Contents of `account.json`; the private key is stored separately in `account.key`, and the
+/// new key of an unfinished key rollover in `pending-account.key`.
 #[derive(Serialize, Deserialize)]
 struct AccountRecord {
     directory: Url,
@@ -139,11 +142,22 @@ impl AccountStore for FsStore {
                 reason: error.to_string(),
             })?;
             let private_key_pem = versioned_dir::read_secret(&version.join(ACCOUNT_KEY_FILE))?;
+            let pending_private_key_pem =
+                match versioned_dir::read_secret(&version.join(PENDING_ACCOUNT_KEY_FILE)) {
+                    Ok(key) => Some(key),
+                    Err(StorageError::Io { source, .. })
+                        if source.kind() == ErrorKind::NotFound =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
             Ok(Some(StoredAccount {
                 directory: record.directory,
                 account_url: record.account_url,
                 contact: record.contact,
                 private_key_pem,
+                pending_private_key_pem,
                 created_at: record.created_at,
             }))
         })
@@ -163,26 +177,32 @@ impl AccountStore for FsStore {
         })
         .map_err(StorageError::Encode)?;
         let private_key_pem = account.private_key_pem.clone();
+        let pending_private_key_pem = account.pending_private_key_pem.clone();
         let modified = SystemTime::from(account.created_at);
         let root = self.root.clone();
         let directory = self.account_dir(id);
         blocking(move || {
             versioned_dir::create_dir_all(&root, Visibility::Shared)?;
-            directory.publish(
-                &[
-                    StagedFile {
-                        name: ACCOUNT_FILE,
-                        contents: &record,
-                        visibility: Visibility::Private,
-                    },
-                    StagedFile {
-                        name: ACCOUNT_KEY_FILE,
-                        contents: private_key_pem.expose_secret().as_bytes(),
-                        visibility: Visibility::Private,
-                    },
-                ],
-                modified,
-            )
+            let mut files = vec![
+                StagedFile {
+                    name: ACCOUNT_FILE,
+                    contents: &record,
+                    visibility: Visibility::Private,
+                },
+                StagedFile {
+                    name: ACCOUNT_KEY_FILE,
+                    contents: private_key_pem.expose_secret().as_bytes(),
+                    visibility: Visibility::Private,
+                },
+            ];
+            if let Some(pending) = &pending_private_key_pem {
+                files.push(StagedFile {
+                    name: PENDING_ACCOUNT_KEY_FILE,
+                    contents: pending.expose_secret().as_bytes(),
+                    visibility: Visibility::Private,
+                });
+            }
+            directory.publish(&files, modified)
         })
         .await
     }

@@ -660,6 +660,7 @@ mod tests {
             account_url: "https://acme-staging-v02.api.letsencrypt.org/acme/acct/1".parse()?,
             contact: Vec::new(),
             private_key_pem: key.to_pkcs8_pem(),
+            pending_private_key_pem: None,
             created_at: OffsetDateTime::now_utc(),
         };
         store

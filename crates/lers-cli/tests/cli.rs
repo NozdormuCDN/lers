@@ -102,6 +102,7 @@ async fn save_account(store: &FsStore) -> TestResult {
         account_url: Url::parse("https://ca.test/acct/1")?,
         contact: Vec::new(),
         private_key_pem: key.to_pkcs8_pem(),
+        pending_private_key_pem: None,
         created_at: OffsetDateTime::now_utc(),
     };
     store

@@ -88,6 +88,7 @@ pub(crate) async fn register_account(
         account_url: client.account_url().clone(),
         contact: options.contact.clone(),
         private_key_pem,
+        pending_private_key_pem: None,
         created_at: OffsetDateTime::now_utc(),
     };
     store.save_account(id, &account).await?;
