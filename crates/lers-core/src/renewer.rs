@@ -9,6 +9,7 @@ use lers_storage::{
 use time::OffsetDateTime;
 
 use crate::acme_client::AcmeClient;
+use crate::certificate_spec::CertificateSpec;
 use crate::client_state::AccountBound;
 use crate::core_error::BoxError;
 use crate::http_transport::HttpTransport;
@@ -30,7 +31,8 @@ use crate::renewal_timing;
 ///    errors;
 /// 3. decides with the [`RenewalPolicy`], which picks a random time inside the ARI window. The
 ///    random value is saved with the state, so the pick stays the same across checks and
-///    restarts;
+///    restarts. A certificate that lacks an identifier of its [`CertificateSpec`] is due at once;
+///    extra identifiers wait for the next regular renewal;
 /// 4. when the certificate is missing or due, issues a new one with its [`Issuer`](crate::Issuer),
 ///    naming the old certificate in `replaces` when the CA's ARI endpoint recognized it, saves it,
 ///    publishes it and calls the deploy hook.
@@ -301,6 +303,13 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
                     .decide(metadata, state.renewal_info.as_ref(), now, state.entropy)
                 {
                     RenewalDecision::RenewNow { reason } => PlannedAction::RenewNow { reason },
+                    RenewalDecision::RenewAt { .. }
+                        if lacks_subjects(metadata, certificate.spec()) =>
+                    {
+                        PlannedAction::RenewNow {
+                            reason: RenewalReason::SubjectsChanged,
+                        }
+                    }
                     RenewalDecision::RenewAt { at, reason } => {
                         PlannedAction::RenewAt { at, reason }
                     }
@@ -535,6 +544,14 @@ async fn publish<T, E>(
         }
         Err(error) => on_event(&RenewalEvent::PublishFailed { error: &error }).await,
     }
+}
+
+/// Whether the certificate lacks an identifier that the spec requests. Extra identifiers do not
+/// count: they go away with the next regular renewal, whereas renewing for them would never end
+/// with a CA that adds identifiers of its own.
+fn lacks_subjects(metadata: &CertMetadata, spec: &CertificateSpec) -> bool {
+    spec.identifiers()
+        .any(|subject| !metadata.subjects.contains(subject))
 }
 
 /// Returns the initial state for the certificate with this serial number.

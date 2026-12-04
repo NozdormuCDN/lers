@@ -654,6 +654,68 @@ async fn due_certificates_are_renewed_with_replaces() -> TestResult {
 }
 
 #[tokio::test]
+async fn certificates_lacking_a_requested_subject_are_renewed_at_once() -> TestResult {
+    let ca = MockCa::new(future_window())?;
+    let mut harness = Harness::new(ca.clone(), RenewalPolicy::default()).await?;
+    let checked = harness.check().await;
+    assert!(
+        matches!(checked.outcome, CheckOutcome::Renewed { .. }),
+        "{checked:?}"
+    );
+
+    // The configuration asks for one more identifier.
+    let www = SubjectId::try_new("www.example.com")?;
+    let mut extended = ManagedCertificate::new(
+        CertName::try_new(NAME)?,
+        CertificateSpec::new(SubjectId::try_new(NAME)?).subject(www.clone()),
+        Issuer::new(
+            harness.certificate.issuer().client().clone(),
+            SolverSet::new(),
+        ),
+    );
+    let plan = harness
+        .renewer
+        .plan(&mut extended, async |_: &RenewalEvent<'_>| {})
+        .await?;
+    assert_eq!(
+        plan.action(),
+        PlannedAction::RenewNow {
+            reason: RenewalReason::SubjectsChanged
+        }
+    );
+    let checked = harness
+        .renewer
+        .check(
+            &mut extended,
+            async |_: &CertificateBundle| -> Result<(), BoxError> { Ok(()) },
+            async |_: &RenewalEvent<'_>| {},
+        )
+        .await;
+    let CheckOutcome::Renewed { metadata } = &checked.outcome else {
+        panic!("the certificate lacks a subject: {checked:?}");
+    };
+    assert!(metadata.subjects.contains(&www), "{metadata:?}");
+
+    // An identifier that is no longer requested waits for the next regular renewal.
+    let plan = harness
+        .renewer
+        .plan(&mut harness.certificate, async |_: &RenewalEvent<'_>| {})
+        .await?;
+    assert!(
+        matches!(
+            plan.action(),
+            PlannedAction::RenewAt {
+                reason: RenewalReason::AriWindow,
+                ..
+            }
+        ),
+        "{plan:?}"
+    );
+    assert_eq!(ca.new_orders().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn failures_back_off_and_follow_the_ca_retry_after() -> TestResult {
     let ca = MockCa::new(future_window())?;
     let mut harness = Harness::new(ca.clone(), RenewalPolicy::default()).await?;

@@ -64,6 +64,10 @@ pub enum RenewalReason {
     AriWindow,
     /// The local threshold.
     Threshold,
+    /// The certificate lacks an identifier that its [`CertificateSpec`](crate::CertificateSpec)
+    /// requests, usually because the identifier was added to the configuration. Only a
+    /// [`Renewer`](crate::Renewer) gives this reason.
+    SubjectsChanged,
 }
 
 impl RenewalPolicy {
