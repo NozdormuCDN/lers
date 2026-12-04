@@ -1,6 +1,8 @@
 //! `lers-solver`: the ACME challenge solving layer.
 //!
-//! - [`ChallengeSolver`] sets up challenge resources and returns a [`ChallengeLease`].
+//! - [`ChallengeSolver`] sets up challenge resources and returns a [`ChallengeLease`];
+//!   [`DynChallengeSolver`] erases the concrete solver type so different solvers can be stored
+//!   together.
 //! - [`ChallengeLease`] cleans up through `release().await` on the normal path; on cancellation,
 //!   `Drop` hands the cleanup to [`CleanupReaper`], so TXT records and challenge certificates
 //!   never leak.
@@ -19,6 +21,7 @@ mod cleanup_action;
 mod cleanup_reaper;
 mod concurrency_limiter;
 mod dns01_solver;
+mod dyn_challenge_solver;
 mod http01_responder;
 mod http01_solver;
 mod solver_error;
@@ -33,6 +36,7 @@ pub use cleanup_action::{Cleanup, CleanupAction};
 pub use cleanup_reaper::{CleanupReaper, ReaperOptions};
 pub use concurrency_limiter::{ConcurrencyLimiter, ConcurrencyPermit};
 pub use dns01_solver::Dns01Solver;
+pub use dyn_challenge_solver::DynChallengeSolver;
 pub use http01_responder::Http01Responder;
 pub use http01_solver::Http01Solver;
 pub use lers_dns::ConcurrencyPolicy;
