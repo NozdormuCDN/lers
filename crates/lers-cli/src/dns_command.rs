@@ -45,7 +45,7 @@ mod tests {
             .lines()
             .filter_map(|line| line.split_whitespace().next())
             .collect();
-        assert_eq!(kinds, ["exec", "memory"]);
+        assert_eq!(kinds, ["cloudflare", "exec", "memory"]);
         Ok(())
     }
 }

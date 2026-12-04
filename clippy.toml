@@ -17,6 +17,7 @@ doc-valid-idents = [
     "ClientHello",
     "CertID",
     "CertifiedKey",
+    "DNSPod",
     "Punycode",
     "PKCS",
     "TypeState",

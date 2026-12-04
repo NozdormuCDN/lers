@@ -1114,6 +1114,8 @@ name = "lers-dns"
 version = "0.1.0"
 dependencies = [
  "hickory-resolver",
+ "http",
+ "lers-http",
  "lers-proto",
  "secrecy",
  "serde",
@@ -1122,6 +1124,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
  "zeroize",
 ]
 

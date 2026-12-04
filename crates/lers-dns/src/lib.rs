@@ -13,6 +13,10 @@
 //! This crate never reads process environment variables: every instance receives its credentials
 //! through an explicit `Config` struct.
 
+#[cfg(feature = "provider-cloudflare")]
+mod cloud_api;
+#[cfg(feature = "provider-cloudflare")]
+mod cloudflare_dns_provider;
 mod concurrency_policy;
 mod config_deserializer;
 mod config_error;
@@ -28,6 +32,8 @@ mod provider_config;
 mod provider_registry;
 mod zone_locator;
 
+#[cfg(feature = "provider-cloudflare")]
+pub use cloudflare_dns_provider::{CloudflareDnsConfig, CloudflareDnsProvider};
 pub use concurrency_policy::ConcurrencyPolicy;
 pub use config_error::ConfigError;
 pub use dns_error::DnsError;

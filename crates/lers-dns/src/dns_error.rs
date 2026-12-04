@@ -1,3 +1,4 @@
+use std::error::Error;
 use std::io;
 use std::time::Duration;
 
@@ -34,6 +35,43 @@ pub enum DnsError {
         /// Underlying I/O error.
         #[source]
         source: io::Error,
+    },
+    /// The API of a DNS provider could not be reached, or it did not answer in time.
+    #[error("cannot reach the API of DNS provider `{provider}`")]
+    Transport {
+        /// Provider kind name.
+        provider: String,
+        /// Underlying error, usually an `HttpError` from `lers-http`.
+        #[source]
+        source: Box<dyn Error + Send + Sync>,
+    },
+    /// The API of a DNS provider rejected a request.
+    #[error("DNS provider `{provider}` rejected a request (HTTP {status}): {message}")]
+    Api {
+        /// Provider kind name.
+        provider: String,
+        /// HTTP status code of the response.
+        status: u16,
+        /// The provider's error code and message, shortened to 512 characters.
+        message: String,
+    },
+    /// The API of a DNS provider returned a response that lers cannot use.
+    #[error("DNS provider `{provider}` returned an unexpected response (HTTP {status}): {reason}")]
+    UnexpectedResponse {
+        /// Provider kind name.
+        provider: String,
+        /// HTTP status code of the response.
+        status: u16,
+        /// What is wrong with the response.
+        reason: String,
+    },
+    /// None of the zones that the provider's credentials can manage holds the record.
+    #[error("DNS provider `{provider}` manages no zone that contains `{name}`")]
+    ZoneNotFound {
+        /// Provider kind name.
+        provider: String,
+        /// Name of the record.
+        name: String,
     },
     /// No provider of this kind is registered.
     #[error("unregistered DNS provider kind `{kind}`")]

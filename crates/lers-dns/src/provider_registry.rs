@@ -71,6 +71,8 @@ impl ProviderRegistry {
         let registry = registry.register::<crate::memory_dns_provider::MemoryDnsProvider>();
         #[cfg(feature = "provider-exec")]
         let registry = registry.register::<crate::exec_dns_provider::ExecDnsProvider>();
+        #[cfg(feature = "provider-cloudflare")]
+        let registry = registry.register::<crate::cloudflare_dns_provider::CloudflareDnsProvider>();
         registry
     }
 
