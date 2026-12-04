@@ -2,14 +2,16 @@
 
 use std::io::{self, Write};
 
-use lers_core::{RenewalDecision, RenewalReason};
+use lers_core::{PlannedAction, RenewalDecision, RenewalPlan, RenewalReason, RenewalTrigger};
 use lers_proto::{AccountStatus, AriCertId, SubjectId};
 use lers_storage::CertMetadata;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-/// Formats a time as RFC 3339, falling back to `Display` when that fails (year out of range).
+/// Formats a time as RFC 3339 in whole seconds, falling back to `Display` when that fails (year
+/// out of range).
 pub(crate) fn rfc3339(at: OffsetDateTime) -> String {
+    let at = at.replace_nanosecond(0).unwrap_or(at);
     at.format(&Rfc3339).unwrap_or_else(|_| at.to_string())
 }
 
@@ -33,6 +35,7 @@ pub(crate) fn reason(reason: RenewalReason) -> &'static str {
         RenewalReason::Expired => "certificate expired",
         RenewalReason::AriWindow => "CA's ARI suggested window",
         RenewalReason::Threshold => "local threshold",
+        RenewalReason::SubjectsChanged => "subjects changed",
         _ => "other reason",
     }
 }
@@ -48,6 +51,46 @@ pub(crate) fn decision(decision: &RenewalDecision) -> String {
     }
 }
 
+/// One-line description of what a renewal check found.
+pub(crate) fn plan(plan: &RenewalPlan) -> String {
+    match plan.action() {
+        PlannedAction::Issue => "not stored; issue now".to_owned(),
+        PlannedAction::RenewNow { reason: why } => format!("renew now ({})", reason(why)),
+        PlannedAction::RenewAt { at, reason: why } => {
+            format!("renew after {} ({})", rfc3339(at), reason(why))
+        }
+        PlannedAction::BackingOff { until } => {
+            let state = plan.state();
+            format!(
+                "due; next attempt after {} ({} failed {}{})",
+                rfc3339(until),
+                state.failures,
+                if state.failures == 1 {
+                    "attempt"
+                } else {
+                    "attempts"
+                },
+                if state.retry_at_from_ca {
+                    ", the CA asked to wait"
+                } else {
+                    ""
+                }
+            )
+        }
+        _ => "unknown renewal action".to_owned(),
+    }
+}
+
+/// Why a renewal was started.
+pub(crate) fn trigger(trigger: RenewalTrigger) -> &'static str {
+    match trigger {
+        RenewalTrigger::Missing => "certificate missing",
+        RenewalTrigger::Due(why) => reason(why),
+        RenewalTrigger::Forced => "forced",
+        _ => "other reason",
+    }
+}
+
 /// Name of an account status.
 pub(crate) fn account_status(status: AccountStatus) -> &'static str {
     match status {
@@ -57,12 +100,12 @@ pub(crate) fn account_status(status: AccountStatus) -> &'static str {
     }
 }
 
-/// Writes the metadata and renewal decision of one certificate.
+/// Writes the metadata of one certificate and, as `renewal`, when it is renewed.
 pub(crate) fn certificate(
     out: &mut impl Write,
     label: &str,
     metadata: &CertMetadata,
-    renewal: &RenewalDecision,
+    renewal: &str,
     now: OffsetDateTime,
 ) -> io::Result<()> {
     writeln!(out, "{label}")?;
@@ -86,5 +129,5 @@ pub(crate) fn certificate(
         "  ARI ID         {}",
         metadata.ari_cert_id.as_ref().map_or("-", AriCertId::as_str)
     )?;
-    writeln!(out, "  Renewal        {}", decision(renewal))
+    writeln!(out, "  Renewal        {renewal}")
 }

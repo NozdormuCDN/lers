@@ -1289,16 +1289,22 @@ fn renewal_prefers_a_point_inside_the_ari_window() -> TestResult {
         }
     ));
 
-    let inverted = window(start + 52 * DAY, start + 50 * DAY)?;
-    assert!(
-        matches!(
-            policy.decide(&cert, Some(&inverted), now, 7),
-            RenewalDecision::RenewAt {
-                reason: RenewalReason::Threshold,
-                ..
-            }
-        ),
-        "a window that ends before it starts is ignored"
-    );
+    // RFC 9773 §4.2: a window whose end equals or precedes its start is invalid.
+    for (start, end) in [
+        (start + 52 * DAY, start + 50 * DAY),
+        (start + 50 * DAY, start + 50 * DAY),
+    ] {
+        let invalid = window(start, end)?;
+        assert!(
+            matches!(
+                policy.decide(&cert, Some(&invalid), now, 7),
+                RenewalDecision::RenewAt {
+                    reason: RenewalReason::Threshold,
+                    ..
+                }
+            ),
+            "a window that does not end after it starts is ignored"
+        );
+    }
     Ok(())
 }

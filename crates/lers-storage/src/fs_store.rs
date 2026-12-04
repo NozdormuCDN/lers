@@ -14,6 +14,8 @@ use crate::account_store::AccountStore;
 use crate::cert_name::CertName;
 use crate::cert_store::CertStore;
 use crate::certificate_bundle::CertificateBundle;
+use crate::renewal_state::RenewalState;
+use crate::renewal_state_store::RenewalStateStore;
 use crate::storage_error::StorageError;
 use crate::stored_account::StoredAccount;
 use crate::versioned_dir::{self, StagedFile, VersionedDir, Visibility};
@@ -24,6 +26,7 @@ const ACCOUNT_FILE: &str = "account.json";
 const ACCOUNT_KEY_FILE: &str = "account.key";
 const CHAIN_FILE: &str = "fullchain.pem";
 const PRIVATE_KEY_FILE: &str = "privkey.pem";
+const RENEWAL_STATE_FILE: &str = "renewal.json";
 
 /// File system store.
 ///
@@ -32,16 +35,22 @@ const PRIVATE_KEY_FILE: &str = "privkey.pem";
 /// ├── accounts/<account>/current -> versions/<version>/    dir 0o700
 /// │                                 ├── account.json           0o600
 /// │                                 └── account.key            0o600
-/// └── certificates/<cert>/current -> versions/<version>/   dir 0o755
-///                                    ├── fullchain.pem         0o644
-///                                    └── privkey.pem           0o600
+/// └── certificates/<cert>/                                 dir 0o755
+///     ├── current -> versions/<version>/
+///     │              ├── fullchain.pem                         0o644
+///     │              └── privkey.pem                           0o600
+///     └── renewal.json                                         0o600
 /// ```
 ///
-/// Every save writes a new versioned directory. Each file is first written to a temporary file
-/// in the same directory (with its permissions set at `open(2)` time), then gets its timestamps
-/// aligned, is flushed with `sync_all`, and is moved into place with an atomic `rename`.
-/// Finally the `current` symlink is switched atomically. The modification time of certificate
-/// files is aligned with the certificate's notBefore. Blocking I/O runs in `spawn_blocking`.
+/// Every save of an account or certificate writes a new versioned directory. Each file is first
+/// written to a temporary file in the same directory (with its permissions set at `open(2)`
+/// time), then gets its timestamps aligned, is flushed with `sync_all`, and is moved into place
+/// with an atomic `rename`. Finally the `current` symlink is switched atomically. The
+/// modification time of certificate files is aligned with the certificate's notBefore.
+///
+/// The [`RenewalState`] of a certificate is replaced in place with the same temporary file and
+/// `rename` steps. It is private because failure messages can quote output of DNS hooks. Blocking
+/// I/O runs in `spawn_blocking`.
 #[derive(Clone, Debug)]
 pub struct FsStore {
     root: PathBuf,
@@ -68,17 +77,32 @@ impl FsStore {
         self.certificate_dir(name).current_link()
     }
 
+    /// Returns the certificate chain file of the current version
+    /// (`certificates/<name>/current/fullchain.pem`): the leaf first, then the intermediates.
+    #[must_use]
+    pub fn chain_path(&self, name: &CertName) -> PathBuf {
+        self.certificate_path(name).join(CHAIN_FILE)
+    }
+
+    /// Returns the private key file of the current version
+    /// (`certificates/<name>/current/privkey.pem`), in PKCS#8 PEM.
+    #[must_use]
+    pub fn private_key_path(&self, name: &CertName) -> PathBuf {
+        self.certificate_path(name).join(PRIVATE_KEY_FILE)
+    }
+
     /// Returns the current version directory of an account (`accounts/<id>/current`).
     #[must_use]
     pub fn account_path(&self, id: &AccountId) -> PathBuf {
         self.account_dir(id).current_link()
     }
 
+    fn certificate_base(&self, name: &CertName) -> PathBuf {
+        self.root.join(CERTIFICATES).join(name.as_str())
+    }
+
     fn certificate_dir(&self, name: &CertName) -> VersionedDir {
-        VersionedDir::new(
-            self.root.join(CERTIFICATES).join(name.as_str()),
-            Visibility::Shared,
-        )
+        VersionedDir::new(self.certificate_base(name), Visibility::Shared)
     }
 
     fn account_dir(&self, id: &AccountId) -> VersionedDir {
@@ -231,6 +255,53 @@ impl CertStore for FsStore {
             }
             names.sort();
             Ok(names)
+        })
+        .await
+    }
+}
+
+impl RenewalStateStore for FsStore {
+    async fn load_renewal_state(
+        &self,
+        name: &CertName,
+    ) -> Result<Option<RenewalState>, StorageError> {
+        let path = self.certificate_base(name).join(RENEWAL_STATE_FILE);
+        blocking(move || {
+            let bytes = match versioned_dir::read_bytes(&path) {
+                Ok(bytes) => bytes,
+                Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| StorageError::Corrupted {
+                    path,
+                    reason: error.to_string(),
+                })
+        })
+        .await
+    }
+
+    async fn save_renewal_state(
+        &self,
+        name: &CertName,
+        state: &RenewalState,
+    ) -> Result<(), StorageError> {
+        let contents = serde_json::to_vec_pretty(state).map_err(StorageError::Encode)?;
+        let directory = self.certificate_base(name);
+        blocking(move || {
+            versioned_dir::create_dir_all(&directory, Visibility::Shared)?;
+            versioned_dir::replace_file(
+                &directory,
+                &StagedFile {
+                    name: RENEWAL_STATE_FILE,
+                    contents: &contents,
+                    visibility: Visibility::Private,
+                },
+                SystemTime::now(),
+            )
         })
         .await
     }

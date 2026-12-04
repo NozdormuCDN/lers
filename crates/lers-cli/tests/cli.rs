@@ -141,7 +141,8 @@ fn daemon_check_accepts_the_example_config() {
     assert!(run.success, "{}", run.stderr);
     assert!(
         run.stdout.contains(
-            "Configuration is valid (tenants: 2, certificates: 3, DNS provider instances: 1)"
+            "Configuration is valid (tenants: 2, certificates: 3, DNS provider instances: 1, \
+             deploy hooks: 1)"
         ),
         "{}",
         run.stdout
@@ -208,6 +209,15 @@ async fn inspect_and_renew_read_the_store() -> TestResult {
     let dir = TempDir::new()?;
     let store = FsStore::new(dir.path());
     let storage = path_str(dir.path())?;
+
+    let run = lers(&["cert", "renew", "--storage", storage]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.contains("No certificates in storage directory"),
+        "{}",
+        run.stdout
+    );
+
     save_certificate(
         &store,
         "fresh.example.com",
@@ -216,15 +226,6 @@ async fn inspect_and_renew_read_the_store() -> TestResult {
         Duration::days(90),
     )
     .await?;
-
-    let run = lers(&["cert", "inspect", "--storage", storage]);
-    assert!(run.success, "{}", run.stderr);
-    assert!(run.stdout.contains("fresh.example.com"), "{}", run.stdout);
-
-    let run = lers(&["cert", "renew", "--storage", storage]);
-    assert!(run.success, "{}", run.stderr);
-    assert!(run.stdout.contains("renew after "), "{}", run.stdout);
-
     save_certificate(
         &store,
         "stale.example.com",
@@ -233,43 +234,92 @@ async fn inspect_and_renew_read_the_store() -> TestResult {
         Duration::days(90),
     )
     .await?;
-    let run = lers(&["cert", "renew", "--storage", storage, "--days", "30"]);
+    let run = lers(&["cert", "inspect", "--storage", storage]);
+    assert!(run.success, "{}", run.stderr);
+    let renewals: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("Renewal"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(renewals.len(), 2, "{}", run.stdout);
     assert!(
-        !run.success,
-        "must not pretend renewal succeeded while a certificate is due"
-    );
-    assert!(
+        renewals[0].starts_with("renew after ") && renewals[0].ends_with(" (local threshold)"),
+        "fresh.example.com: {}",
         run.stdout
-            .contains("stale.example.com  renew now (local threshold)"),
-        "{}",
+    );
+    assert_eq!(
+        renewals[1], "renew now (local threshold)",
+        "stale.example.com: {}",
         run.stdout
     );
+
+    // Options that contradict each other are rejected before anything else.
+    let run = lers(&[
+        "cert",
+        "renew",
+        "--challenge",
+        "alpn",
+        "--webroot",
+        storage,
+        "--storage",
+        storage,
+    ]);
+    assert!(!run.success);
     assert!(
-        run.stderr
-            .contains("renewal issuance is not implemented yet"),
+        run.stderr.contains("`--webroot` applies only to http-01"),
         "{}",
         run.stderr
     );
+
+    // Renewal asks the account's CA, even for a dry run: its ARI window decides.
+    let run = lers(&["cert", "renew", "--dry-run", "--storage", storage]);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("account `default` does not exist"),
+        "{}",
+        run.stderr
+    );
+    save_account(&store).await?;
+    let run = lers(&["cert", "renew", "--dry-run", "--storage", storage]);
+    assert!(!run.success);
+    assert!(run.stderr.contains("ca.test"), "{}", run.stderr);
     Ok(())
 }
 
 #[test]
-fn issue_help_lists_the_challenge_options() {
-    let run = lers(&["cert", "issue", "--help"]);
-    assert!(run.success, "{}", run.stderr);
-    for option in [
+fn issue_and_renew_help_list_the_challenge_options() {
+    let challenge_options = [
         "--http-listen",
         "--webroot",
         "--alpn-listen",
         "--dns-provider",
         "--preferred-chain",
         "--force",
-    ] {
+    ];
+    let run = lers(&["cert", "issue", "--help"]);
+    assert!(run.success, "{}", run.stderr);
+    for option in challenge_options {
         assert!(run.stdout.contains(option), "{}", run.stdout);
     }
     assert!(
         run.stdout.contains("[default: ec-p384]"),
         "certificate keys must default to P-384: {}",
+        run.stdout
+    );
+
+    let run = lers(&["cert", "renew", "--help"]);
+    assert!(run.success, "{}", run.stderr);
+    for option in
+        challenge_options
+            .into_iter()
+            .chain(["--dry-run", "--no-ari", "--days", "--key-type"])
+    {
+        assert!(run.stdout.contains(option), "{}", run.stdout);
+    }
+    assert!(
+        !run.stdout.contains("[default: ec-p384]"),
+        "renewed keys keep the current algorithm: {}",
         run.stdout
     );
 }

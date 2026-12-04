@@ -64,6 +64,10 @@ pub enum RenewalReason {
     AriWindow,
     /// The local threshold.
     Threshold,
+    /// The certificate lacks an identifier that its [`CertificateSpec`](crate::CertificateSpec)
+    /// requests, usually because the identifier was added to the configuration. Only a
+    /// [`Renewer`](crate::Renewer) gives this reason.
+    SubjectsChanged,
 }
 
 impl RenewalPolicy {
@@ -71,7 +75,8 @@ impl RenewalPolicy {
     ///
     /// With an ARI window, picks a renewal time uniformly within it per RFC 9773 §4.2, with
     /// `entropy` determining the exact point so that large numbers of clients spread out their
-    /// requests; an invalid window (end before start) falls back to the local threshold.
+    /// requests; an invalid window (one that does not end after it starts) falls back to the
+    /// local threshold.
     #[must_use]
     pub fn decide(
         &self,
@@ -108,7 +113,7 @@ fn schedule(at: OffsetDateTime, now: OffsetDateTime, reason: RenewalReason) -> R
 
 fn pick_in_window(window: &SuggestedWindow, entropy: u64) -> Option<OffsetDateTime> {
     let span = window.end - window.start;
-    if span.is_negative() {
+    if !span.is_positive() {
         return None;
     }
     let span_nanos = u64::try_from(span.whole_nanoseconds()).ok()?;

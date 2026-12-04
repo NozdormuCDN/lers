@@ -1,16 +1,17 @@
+use std::error::Error;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use lers_dns::ProviderRegistry;
+use tracing::field;
 
 use crate::cli_error::CliError;
-use crate::daemon::Daemon;
+use crate::daemon::{self, Daemon};
 use crate::daemon_event::DaemonEvent;
 use crate::daemon_signals::DaemonSignals;
-use crate::lers_config::LersConfig;
+use crate::renewal_log;
 use crate::report;
 
 /// `lers daemon`.
@@ -26,8 +27,9 @@ pub(crate) struct DaemonArgs {
     config: PathBuf,
     /// Validate the configuration, print a summary and exit
     ///
-    /// Checks the syntax, cross-references and DNS provider settings. Does not access the network
-    /// or start the daemon.
+    /// Checks the syntax, the cross-references, the DNS provider settings and the files that the
+    /// configuration names: CA bundles, webroots and deploy hook programs. Does not access the
+    /// network or start the daemon.
     #[arg(long)]
     check: bool,
 }
@@ -35,27 +37,28 @@ pub(crate) struct DaemonArgs {
 impl DaemonArgs {
     /// Runs the subcommand.
     pub(crate) async fn run(&self, out: &mut impl Write) -> Result<(), CliError> {
-        let config = LersConfig::load(&self.config)?;
-        let providers = config.build_dns_providers(&ProviderRegistry::with_builtin_providers())?;
+        let loaded = daemon::load_config(&self.config)?;
         if self.check {
+            let (config, dns_providers) = &loaded;
             config.describe(out)?;
             writeln!(
                 out,
                 "Configuration is valid (tenants: {}, certificates: {}, \
-                 DNS provider instances: {})",
+                 DNS provider instances: {}, deploy hooks: {})",
                 config.tenants.len(),
                 config.certificate_names().count(),
-                providers.len()
+                dns_providers.len(),
+                config.deploy_hooks.len()
             )?;
             return Ok(());
         }
         warn_if_readable_by_others(&self.config);
         let mut signals = DaemonSignals::install().map_err(CliError::Signal)?;
-        Daemon::start(self.config.clone(), config)
-            .run(&mut signals, async |event: &DaemonEvent<'_>| {
-                log_event(event);
-            })
-            .await
+        Daemon::start(self.config.clone(), loaded)
+            .await?
+            .run(&mut signals, log_event)
+            .await;
+        Ok(())
     }
 }
 
@@ -74,50 +77,88 @@ fn warn_if_readable_by_others(path: &Path) {
     }
 }
 
-fn log_event(event: &DaemonEvent<'_>) {
+async fn log_event(event: &DaemonEvent<'_>) {
     match event {
-        DaemonEvent::Started { certificates } => {
-            tracing::info!(certificates = *certificates, "daemon started");
-        }
-        DaemonEvent::CertificatePublished { name, metadata } => tracing::info!(
-            certificate = %name,
-            serial = %metadata.serial_hex,
-            not_after = %report::rfc3339(metadata.not_after),
-            "certificate published to the hot-reload channel"
+        DaemonEvent::Started {
+            tenants,
+            certificates,
+            http01,
+            tls_alpn01,
+        } => tracing::info!(
+            tenants = *tenants,
+            certificates = *certificates,
+            http01 = http01.map(field::display),
+            tls_alpn01 = tls_alpn01.map(field::display),
+            "daemon started"
         ),
-        DaemonEvent::CertificateMissing { name } => tracing::warn!(
-            certificate = %name,
-            "certificate not found in storage; automatic initial issuance is not implemented yet"
+        DaemonEvent::AccountRestored { tenant, url } => {
+            tracing::info!(%tenant, account = %url, "account restored");
+        }
+        DaemonEvent::AccountRegistered { tenant, url } => {
+            tracing::info!(%tenant, account = %url, "account registered and saved");
+        }
+        DaemonEvent::TenantFailed {
+            tenant,
+            error,
+            retry_at,
+        } => tracing::error!(
+            %tenant,
+            error = *error as &dyn Error,
+            retry_at = %report::rfc3339(*retry_at),
+            "cannot connect the account; its certificates wait"
         ),
-        DaemonEvent::PublishFailed { name, error } => {
-            tracing::error!(certificate = %name, error = %error, "failed to publish certificate");
-        }
-        DaemonEvent::StorageFailed { name, error } => {
-            tracing::error!(certificate = %name, error = %error, "failed to read certificate");
-        }
-        DaemonEvent::RenewalScheduled { name, at, reason } => tracing::info!(
-            certificate = %name,
+        DaemonEvent::Renewal(event) => renewal_log::log_renewal_event(event),
+        DaemonEvent::RenewalScheduled { at, reason } => tracing::info!(
             at = %report::rfc3339(*at),
             reason = report::reason(*reason),
             "renewal scheduled"
         ),
-        DaemonEvent::RenewalDue { name, reason } => tracing::warn!(
-            certificate = %name,
-            reason = report::reason(*reason),
-            "certificate is due for renewal; automatic renewal issuance is not implemented yet"
+        DaemonEvent::BackingOff { until } => tracing::warn!(
+            until = %report::rfc3339(*until),
+            "renewal is due, but earlier failures delay the next attempt"
         ),
-        DaemonEvent::ConfigReloaded { certificates } => {
-            tracing::info!(certificates = *certificates, "configuration reloaded");
+        DaemonEvent::CheckFailed { error, retry_at } => tracing::error!(
+            error = *error as &dyn Error,
+            retry_at = %report::rfc3339(*retry_at),
+            "renewal failed"
+        ),
+        DaemonEvent::DueAfterRenewal { next_check } => tracing::warn!(
+            next_check = %report::rfc3339(*next_check),
+            "the new certificate is due for renewal already; check the renewal settings, such \
+             as renew_before_days against the certificate lifetime"
+        ),
+        DaemonEvent::BackoffLifted => {
+            tracing::info!("lifted the delay that earlier failures put on the next attempt");
         }
-        DaemonEvent::ConfigReloadFailed { error } => {
-            tracing::error!(error = %error, "failed to reload configuration; keeping the old one");
+        DaemonEvent::BackoffNotLifted { error } => tracing::warn!(
+            error = *error as &dyn Error,
+            "cannot lift the delay that earlier failures put on the next attempt"
+        ),
+        DaemonEvent::ConfigReloaded {
+            tenants,
+            certificates,
+            http01,
+            tls_alpn01,
+        } => tracing::info!(
+            tenants = *tenants,
+            certificates = *certificates,
+            http01 = http01.map(field::display),
+            tls_alpn01 = tls_alpn01.map(field::display),
+            "configuration reloaded"
+        ),
+        DaemonEvent::ConfigReloadFailed { error } => tracing::error!(
+            error = *error as &dyn Error,
+            "failed to reload the configuration; keeping the old one"
+        ),
+        DaemonEvent::Stopping => {
+            tracing::info!("shutdown signal received; waiting for the challenge cleanup");
         }
-        DaemonEvent::Stopping => tracing::info!("shutdown signal received; awaiting cleanup tasks"),
-        DaemonEvent::CleanupTimedOut { timeout } => {
-            tracing::warn!(
-                ?timeout,
-                "cleanup tasks timed out; some challenge records may remain"
-            );
+        DaemonEvent::CleanupTimedOut { timeout } => tracing::warn!(
+            ?timeout,
+            "the challenge cleanup timed out; some challenge records may remain"
+        ),
+        DaemonEvent::CleanupSkipped => {
+            tracing::warn!("second shutdown signal received; some challenge records may remain");
         }
     }
 }

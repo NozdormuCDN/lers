@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lers_core::{CoreError, IssueError};
+use lers_core::{CoreError, IssueError, RenewError};
 use lers_crypto::CryptoError;
 use lers_dns::DnsError;
 use lers_proto::{ChallengeType, ProtoError};
@@ -162,7 +162,8 @@ pub(crate) enum CliError {
         code(lers::challenge::server),
         help(
             "listening on ports below 1024 usually needs root or CAP_NET_BIND_SERVICE, and the \
-             default address [::] needs IPv6; `--webroot` and `--challenge dns` need no listener"
+             default address [::] needs IPv6; HTTP-01 through a webroot and DNS-01 need no \
+             listener"
         )
     )]
     ChallengeServer {
@@ -198,6 +199,55 @@ pub(crate) enum CliError {
         /// Underlying error, which carries the CA's problem document when there is one.
         #[source]
         source: Box<IssueError>,
+    },
+
+    /// A stored certificate's subjects do not fit the challenge options of `lers cert renew`.
+    #[error("certificate `{name}` cannot be renewed with these challenge options")]
+    #[diagnostic(
+        code(lers::renew::challenge),
+        help("renew it on its own with `--name` and the challenge options it needs")
+    )]
+    RenewChallenge {
+        /// Certificate name.
+        name: CertName,
+        /// How the subjects and the options disagree.
+        #[source]
+        source: ChallengeMismatch,
+    },
+
+    /// Renewing a certificate failed.
+    #[error("failed to renew certificate `{name}`")]
+    #[diagnostic(code(lers::renew))]
+    Renew {
+        /// Certificate name.
+        name: CertName,
+        /// Underlying error, which carries the CA's problem document when there is one.
+        #[source]
+        source: Box<RenewError>,
+    },
+
+    /// A stored certificate names no subject that could be requested again.
+    #[error("certificate `{name}` has no subject alternative names to request again")]
+    #[diagnostic(
+        code(lers::renew::subjects),
+        help("issue a replacement with `lers cert issue --force` and the domains it needs")
+    )]
+    NothingToRenew {
+        /// Certificate name.
+        name: CertName,
+    },
+
+    /// Several certificates could not be renewed; each error is reported on its own.
+    #[error("{failed} of {checked} certificates could not be renewed")]
+    #[diagnostic(code(lers::renew::several))]
+    Renewals {
+        /// Number of certificates that could not be renewed.
+        failed: usize,
+        /// Number of certificates checked.
+        checked: usize,
+        /// The errors, most of them about one certificate each.
+        #[related]
+        errors: Vec<CliError>,
     },
 
     /// Connecting to a TLS server failed.
@@ -241,6 +291,38 @@ pub(crate) enum CliError {
     TermsNotAccepted {
         /// URL of the terms.
         terms: Url,
+    },
+
+    /// A tenant's account cannot be registered before the tenant agrees to the CA's terms of
+    /// service.
+    #[error("tenant `{tenant}` has not agreed to the CA's terms of service: {terms}")]
+    #[diagnostic(
+        code(lers::daemon::terms),
+        help("read the terms, then set `terms_of_service = \"agreed\"` in the tenant")
+    )]
+    TenantTermsNotAgreed {
+        /// Tenant name.
+        tenant: AccountId,
+        /// URL of the terms.
+        terms: Url,
+    },
+
+    /// The saved account of a tenant belongs to another CA than the one the tenant names.
+    #[error("account `{account}` belongs to {saved}, but its tenant names {configured}")]
+    #[diagnostic(
+        code(lers::daemon::directory),
+        help(
+            "an account belongs to one CA: set the tenant's `directory` back, or rename the \
+             tenant to register a new account"
+        )
+    )]
+    AccountDirectoryMismatch {
+        /// Account name, which is also the tenant name.
+        account: AccountId,
+        /// URL of the directory the account was registered with.
+        saved: String,
+        /// URL of the directory in the configuration.
+        configured: String,
     },
 
     /// An irreversible action was not confirmed.
