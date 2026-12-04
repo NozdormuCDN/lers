@@ -18,8 +18,10 @@ the standalone servers in `lers-solver`. In the CLI, `cert issue` obtains a cert
 the built-in HTTP-01 server, a webroot, the built-in TLS-ALPN-01 listener or a DNS provider and
 saves it to the storage directory, `cert renew` renews the stored certificates that are due, and
 `cert inspect --remote` shows the certificate a TLS server presents; with `--server`, `cert inspect`
-also shows the CA's ARI window for that certificate or for a PEM file. `account key-rollover` still
-stops with a "not implemented yet" error (see the roadmap below). `lers daemon` runs the `Renewer`
+also shows the CA's ARI window for that certificate or for a PEM file. `account update` replaces an
+account's contact emails, and `account key-rollover` replaces its key: the new key is saved before
+the CA is asked to switch, and the next command that uses the account keeps whichever key the CA
+accepts, so a lost answer cannot lock the account out. `lers daemon` runs the `Renewer`
 for every certificate in its configuration file: it restores or registers each tenant's account,
 shares one connection to each CA between the tenants that use it, issues missing certificates,
 renews due ones through shared challenge servers, publishes them to `CertWatch` and runs their
@@ -104,7 +106,6 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 
 ## Roadmap
 
-- Account key rollover and contact updates.
 - Post-quantum certificates: ML-DSA keys and Merkle Tree Certificates, including landmark-relative
   certificates (draft-ietf-plants-merkle-tree-certs). Let's Encrypt aims to make MTCs generally
   available in early February 2027.

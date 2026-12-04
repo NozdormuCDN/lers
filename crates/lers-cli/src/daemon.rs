@@ -466,10 +466,8 @@ async fn connect_account(
     }
     let client = ca_client(cas, tenant).await?;
     if let Some(saved) = saved {
-        let signer = account_args::account_signer(&saved)?;
-        let client = client
-            .restore_account(signer, saved.account_url.clone())
-            .await?;
+        let (_, client) =
+            account_args::restore_account(&client, store, &tenant.name, saved).await?;
         return Ok((client, false));
     }
     let terms_of_service = tenant.terms_of_service.terms_of_service();

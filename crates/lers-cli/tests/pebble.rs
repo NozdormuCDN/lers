@@ -19,6 +19,9 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lers_crypto::{KeyAlgorithm, PrivateKeyMaterial};
+use lers_storage::{AccountId, AccountStore, FsStore, StoredAccount};
+use secrecy::ExposeSecret;
 use tempfile::TempDir;
 
 use crate::common::{TestResult, lers, path_str};
@@ -253,6 +256,100 @@ fn inspect_the_ari_window_of_a_file(chain: &Path) -> TestResult {
         "{}",
         run.stdout
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Pebble: docker compose -f docker-compose.pebble.yml up -d"]
+async fn pebble_updates_the_contact_and_rolls_over_the_key_with_the_cli() -> TestResult {
+    let dir = TempDir::new()?;
+    let storage = path_str(dir.path())?;
+    let account = |args: &[&str]| {
+        lers(
+            &[
+                &["account"],
+                args,
+                &["--ca-bundle", MINICA, "--storage", storage],
+            ]
+            .concat(),
+        )
+    };
+    let account_key = |summary: &str| field(summary, "Account key").map(str::to_owned);
+    let contact = "mailto:pki@example.com, mailto:security@example.org";
+    let run = account(&[
+        "register",
+        "--server",
+        "pebble",
+        "--accept-tos",
+        "-m",
+        "ops@example.com",
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    let run = account(&[
+        "update",
+        "-m",
+        "pki@example.com",
+        "-m",
+        "security@example.org",
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(field(&run.stdout, "Contact"), Some(contact));
+
+    let run = account(&["info"]);
+    assert!(run.success, "{}", run.stderr);
+    let old_key = account_key(&run.stdout).ok_or("no account key")?;
+    let store = FsStore::new(dir.path());
+    let id = AccountId::try_new("default")?;
+    let before = store.load_account(&id).await?.ok_or("no saved account")?;
+    let run = account(&["key-rollover", "--key-type", "ec-p384"]);
+    assert!(run.success, "{}", run.stderr);
+    let after = store.load_account(&id).await?.ok_or("no saved account")?;
+    assert!(after.pending_private_key_pem.is_none());
+    let run = account(&["info"]);
+    assert!(run.success, "{}", run.stderr);
+    let new_key = account_key(&run.stdout).ok_or("no account key")?;
+    assert_ne!(new_key, old_key);
+    assert!(new_key.starts_with("ec-p384 "), "{new_key}");
+    assert_eq!(field(&run.stdout, "Contact"), Some(contact));
+
+    // An interrupted rollover leaves a pending key, which the next command keeps if the CA
+    // switched to it, and drops if the CA never saw it.
+    let unknown = PrivateKeyMaterial::generate(KeyAlgorithm::EcP256)?.to_pkcs8_pem();
+    let interrupted = [
+        (
+            StoredAccount {
+                pending_private_key_pem: Some(after.private_key_pem.clone()),
+                ..before
+            },
+            "key rollover took effect",
+        ),
+        (
+            StoredAccount {
+                pending_private_key_pem: Some(unknown),
+                ..after.clone()
+            },
+            "key rollover did not take effect",
+        ),
+    ];
+    for (saved, log) in interrupted {
+        store.save_account(&id, &saved).await?;
+        let run = account(&["info"]);
+        assert!(run.success, "{}", run.stderr);
+        assert!(run.stderr.contains(log), "{}", run.stderr);
+        assert_eq!(account_key(&run.stdout).as_ref(), Some(&new_key));
+        let resolved = store.load_account(&id).await?.ok_or("no saved account")?;
+        assert_eq!(
+            resolved.private_key_pem.expose_secret(),
+            after.private_key_pem.expose_secret()
+        );
+        assert!(resolved.pending_private_key_pem.is_none());
+    }
+
+    let run = account(&["update", "--no-email"]);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(field(&run.stdout, "Contact"), Some("-"));
+    let run = account(&["deactivate", "--yes"]);
+    assert!(run.success, "{}", run.stderr);
     Ok(())
 }
 

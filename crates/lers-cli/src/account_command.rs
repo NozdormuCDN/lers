@@ -1,10 +1,11 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use lers_core::{AcmeClient, ExternalAccountKey, NewAccountOptions, RetryPolicy, TermsOfService};
-use lers_crypto::KeyAlgorithm;
+use lers_crypto::{AcmeSigner, PrivateKeyMaterial};
 use lers_storage::AccountStore;
+use url::Url;
 
 use crate::account_args::{self, AccountArgs};
 use crate::ca_directory::CaDirectory;
@@ -24,7 +25,13 @@ pub(crate) enum AccountCommand {
     Register(RegisterArgs),
     /// Query the account status from the CA
     Info(InfoArgs),
-    /// Roll over the account key (RFC 8555 §7.3.5)
+    /// Replace the account's contact emails (RFC 8555 §7.3.2)
+    Update(UpdateArgs),
+    /// Replace the account key with a new one (RFC 8555 §7.3.5)
+    ///
+    /// The new key is saved before the CA is asked to switch, so it survives a lost answer: the
+    /// next command that uses the account keeps whichever key the CA accepts. A running `lers
+    /// daemon` signs with the old key until it reloads its configuration (SIGHUP).
     KeyRollover(KeyRolloverArgs),
     /// Deactivate the account permanently
     ///
@@ -80,6 +87,24 @@ pub(crate) struct InfoArgs {
     trust: TrustArgs,
 }
 
+/// `lers account update`.
+#[derive(Debug, Args)]
+#[command(group = ArgGroup::new("contact").args(["contacts", "no_email"]).required(true))]
+pub(crate) struct UpdateArgs {
+    #[command(flatten)]
+    account: AccountArgs,
+    /// Contact email, replacing the current ones; may be repeated
+    #[arg(long = "email", short = 'm', value_name = "EMAIL")]
+    contacts: Vec<Contact>,
+    /// Remove every contact email
+    #[arg(long)]
+    no_email: bool,
+    #[command(flatten)]
+    storage: StorageArgs,
+    #[command(flatten)]
+    trust: TrustArgs,
+}
+
 /// `lers account key-rollover`.
 #[derive(Debug, Args)]
 pub(crate) struct KeyRolloverArgs {
@@ -90,6 +115,8 @@ pub(crate) struct KeyRolloverArgs {
     key_type: KeyType,
     #[command(flatten)]
     storage: StorageArgs,
+    #[command(flatten)]
+    trust: TrustArgs,
 }
 
 /// `lers account deactivate`.
@@ -112,6 +139,7 @@ impl AccountCommand {
         match self {
             Self::Register(args) => args.run(out).await,
             Self::Info(args) => args.run(out).await,
+            Self::Update(args) => args.run(out).await,
             Self::KeyRollover(args) => args.run(out).await,
             Self::Deactivate(args) => args.run(out).await,
         }
@@ -183,7 +211,9 @@ impl InfoArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
         let store = self.storage.store();
         let stored = self.account.load(&store).await?;
-        let client = account_args::connect_stored(&stored, &self.trust).await?;
+        let (stored, client) =
+            account_args::connect_stored(&store, &self.account.account, stored, &self.trust)
+                .await?;
         let account = client.account();
         let signer = client.signer();
         writeln!(out, "Account       {}", self.account.account)?;
@@ -206,21 +236,74 @@ impl InfoArgs {
     }
 }
 
+impl UpdateArgs {
+    async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
+        let store = self.storage.store();
+        let id = &self.account.account;
+        let stored = self.account.load(&store).await?;
+        let (mut stored, mut client) =
+            account_args::connect_stored(&store, id, stored, &self.trust).await?;
+        let contact: Vec<Url> = self
+            .contacts
+            .iter()
+            .map(|contact| contact.url().clone())
+            .collect();
+        let account = client.update_contact(&contact).await?;
+        writeln!(out, "Account `{id}` updated")?;
+        writeln!(out, "Contact       {}", report::join(&account.contact))?;
+        stored.contact = contact;
+        store.save_account(id, &stored).await?;
+        Ok(())
+    }
+}
+
 impl KeyRolloverArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
         let store = self.storage.store();
+        let id = &self.account.account;
         let stored = self.account.load(&store).await?;
+        let ca = AcmeClient::connect(
+            self.trust.transport()?,
+            &stored.directory,
+            RetryPolicy::default(),
+        )
+        .await?;
+        let (mut stored, client) = account_args::restore_account(&ca, &store, id, stored).await?;
+        let key = PrivateKeyMaterial::generate(self.key_type.into())?;
+        let key_pem = key.to_pkcs8_pem();
+        let signer = AcmeSigner::new(key)?;
+        let thumbprint = signer.thumbprint().clone();
+        // Saved first, so that a lost answer cannot lose the key the CA may have switched to.
+        stored.pending_private_key_pem = Some(key_pem.clone());
+        store.save_account(id, &stored).await?;
+        let client = match client.rollover_key(signer).await {
+            Ok(client) => {
+                stored.private_key_pem = key_pem;
+                stored.pending_private_key_pem = None;
+                store.save_account(id, &stored).await?;
+                client
+            }
+            Err(error) => {
+                // The CA may have switched keys even though its answer did not arrive.
+                let (_, client) = account_args::restore_account(&ca, &store, id, stored).await?;
+                if *client.signer().thumbprint() != thumbprint {
+                    return Err(error.into());
+                }
+                client
+            }
+        };
         writeln!(
             out,
-            "Would replace the key of account `{}` ({}) with a new {} key",
-            self.account.account,
-            stored.account_url,
-            KeyAlgorithm::from(self.key_type)
+            "Account `{id}` now uses a new {} key (JWK thumbprint {})",
+            client.signer().algorithm(),
+            thumbprint.as_str()
         )?;
-        Err(CliError::NotYetImplemented {
-            feature: "account key rollover",
-            workaround: None,
-        })
+        writeln!(
+            out,
+            "Account data saved to {}",
+            store.account_path(id).display()
+        )?;
+        Ok(())
     }
 }
 

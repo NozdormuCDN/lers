@@ -74,7 +74,9 @@ path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Each tenant has its own ACME account; the tenant name is also the account name in the storage
 # directory. The daemon restores the saved account, or registers a new one with the contact, terms
-# of service agreement and EAB credentials below and saves it.
+# of service agreement and EAB credentials below and saves it. These settings apply only to the
+# registration: `lers account update` changes the contact of a registered account, and `lers account
+# key-rollover` replaces its key.
 [[tenant]]
 name = "corp"
 directory = "letsencrypt-staging"
