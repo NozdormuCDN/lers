@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.0"
+publish = false
+
+[workspace.dependencies]
+# Internal crates. Dependencies flow proto -> crypto/dns/storage -> solver -> core -> cli and must
+# stay acyclic.
+lers-proto = { path = "crates/lers-proto" }
+lers-crypto = { path = "crates/lers-crypto" }
+lers-dns = { path = "crates/lers-dns", default-features = false }
+lers-solver = { path = "crates/lers-solver" }
+lers-storage = { path = "crates/lers-storage" }
+lers-core = { path = "crates/lers-core" }
+
+# Cryptography: aws-lc-rs is the only backend; rustls, rcgen and reqwest are bound to it explicitly.
+aws-lc-rs = "1.19"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+rustls-platform-verifier = "0.7"
+secrecy = { version = "0.10.3", features = ["serde"] }
+x509-parser = "0.18.1"
+zeroize = { version = "1.9", features = ["derive"] }
+
+# Networking and parsing
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "system-config"] }
+idna = "1.1"
+http = "1.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json"] }
+url = { version = "2.5.9", features = ["serde"] }
+
+# Async runtime, serialization and errors
+base64 = "0.23.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
+tokio = { version = "1.54", default-features = false }
+toml = "1.2"
+tracing = "0.1.44"
+
+# CLI
+clap = { version = "4.6", features = ["derive"] }
+miette = { version = "7.6", features = ["fancy"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
+
+# Testing
+tempfile = "3.27"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
