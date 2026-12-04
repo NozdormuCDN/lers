@@ -11,7 +11,7 @@ use crate::account_args::{self, AccountArgs};
 use crate::ca_directory::CaDirectory;
 use crate::cli_error::CliError;
 use crate::contact::Contact;
-use crate::key_type::KeyType;
+use crate::key_type::AccountKeyType;
 use crate::report;
 use crate::storage_args::StorageArgs;
 use crate::trust_args::TrustArgs;
@@ -59,8 +59,8 @@ pub(crate) struct RegisterArgs {
     #[arg(long)]
     accept_tos: bool,
     /// Account key algorithm
-    #[arg(long, value_enum, value_name = "ALGORITHM", default_value_t = KeyType::ACCOUNT_DEFAULT)]
-    key_type: KeyType,
+    #[arg(long, value_enum, value_name = "ALGORITHM", default_value_t = AccountKeyType::DEFAULT)]
+    key_type: AccountKeyType,
     /// Key ID for External Account Binding (EAB)
     #[arg(long, value_name = "KID", requires = "eab_hmac_key_file")]
     eab_kid: Option<String>,
@@ -111,8 +111,8 @@ pub(crate) struct KeyRolloverArgs {
     #[command(flatten)]
     account: AccountArgs,
     /// Algorithm of the new account key
-    #[arg(long, value_enum, value_name = "ALGORITHM", default_value_t = KeyType::ACCOUNT_DEFAULT)]
-    key_type: KeyType,
+    #[arg(long, value_enum, value_name = "ALGORITHM", default_value_t = AccountKeyType::DEFAULT)]
+    key_type: AccountKeyType,
     #[command(flatten)]
     storage: StorageArgs,
     #[command(flatten)]

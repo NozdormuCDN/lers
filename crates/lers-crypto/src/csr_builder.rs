@@ -11,6 +11,8 @@ use zeroize::Zeroizing;
 
 use crate::crypto_error::CryptoError;
 use crate::key_algorithm::KeyAlgorithm;
+#[cfg(feature = "ml-dsa")]
+use crate::ml_dsa;
 use crate::private_key_material::PrivateKeyMaterial;
 
 /// OID of the TLS Feature extension (RFC 7633), used to request OCSP Must-Staple.
@@ -116,7 +118,7 @@ impl CsrBuilder {
             CsrKey::Generate(algorithm) => PrivateKeyMaterial::generate(algorithm)?,
             CsrKey::Existing(key) => key,
         };
-        let key_pair = rcgen_key_pair(&private_key)?;
+        let signing_key = csr_signing_key(&private_key)?;
 
         let mut params = CertificateParams::default();
         params.distinguished_name = DistinguishedName::new();
@@ -140,7 +142,11 @@ impl CsrBuilder {
                     MUST_STAPLE_VALUE.to_vec(),
                 ));
         }
-        let request = params.serialize_request(&*key_pair)?;
+        let request = match &signing_key {
+            CsrSigningKey::Rcgen(key_pair) => params.serialize_request(&**key_pair)?,
+            #[cfg(feature = "ml-dsa")]
+            CsrSigningKey::MlDsa(key) => params.serialize_request(key)?,
+        };
         Ok(Csr {
             der: request.der().to_vec(),
             private_key,
@@ -210,18 +216,29 @@ pub(crate) fn subject_alt_name(subject: &SubjectId) -> Result<SanType, CryptoErr
     }
 }
 
-/// Loads private key material as an rcgen signing key.
-///
-/// The returned value zeroizes rcgen's internal DER copy when it is dropped.
-pub(crate) fn rcgen_key_pair(key: &PrivateKeyMaterial) -> Result<Zeroizing<KeyPair>, CryptoError> {
+/// A certificate private key, loaded to sign a CSR through rcgen.
+enum CsrSigningKey {
+    /// Loaded by rcgen, whose copy of the DER is zeroized on drop.
+    Rcgen(Zeroizing<KeyPair>),
+    /// Loaded by aws-lc-rs, because rcgen cannot load ML-DSA keys.
+    #[cfg(feature = "ml-dsa")]
+    MlDsa(ml_dsa::CsrSigner),
+}
+
+/// Loads private key material to sign a CSR with.
+fn csr_signing_key(key: &PrivateKeyMaterial) -> Result<CsrSigningKey, CryptoError> {
     let algorithm: &'static SignatureAlgorithm = match key.algorithm() {
         KeyAlgorithm::EcP256 => &PKCS_ECDSA_P256_SHA256,
         KeyAlgorithm::EcP384 => &PKCS_ECDSA_P384_SHA384,
         KeyAlgorithm::Ed25519 => &PKCS_ED25519,
         KeyAlgorithm::Rsa2048 | KeyAlgorithm::Rsa3072 | KeyAlgorithm::Rsa4096 => &PKCS_RSA_SHA256,
+        #[cfg(feature = "ml-dsa")]
+        KeyAlgorithm::MlDsa44 | KeyAlgorithm::MlDsa65 | KeyAlgorithm::MlDsa87 => {
+            return Ok(CsrSigningKey::MlDsa(ml_dsa::CsrSigner::new(key)?));
+        }
     };
     let der = PrivatePkcs8KeyDer::from(key.pkcs8_der());
-    Ok(Zeroizing::new(KeyPair::from_pkcs8_der_and_sign_algo(
-        &der, algorithm,
-    )?))
+    Ok(CsrSigningKey::Rcgen(Zeroizing::new(
+        KeyPair::from_pkcs8_der_and_sign_algo(&der, algorithm)?,
+    )))
 }

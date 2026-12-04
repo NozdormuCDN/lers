@@ -132,7 +132,8 @@ challenge = "http-01"
 # from the standalone server:
 # webroot = "/var/www/html"
 # Certificate key algorithm. Defaults to ec-p384, following Let's Encrypt's recommendation of
-# 2026-12-03; rsa3072 is the recommended RSA size.
+# 2026-12-03; rsa3072 is the recommended RSA size. A lers built with the ml-dsa feature also
+# accepts ml-dsa-44, ml-dsa-65 and ml-dsa-87 here, but not for account_key.
 key_type = "ec-p384"
 # Prefer the alternate chain whose topmost certificate is issued by this common name:
 # preferred_chain = "ISRG Root X2"

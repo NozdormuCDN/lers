@@ -13,6 +13,8 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto_error::CryptoError;
 use crate::key_algorithm::KeyAlgorithm;
+#[cfg(feature = "ml-dsa")]
+use crate::ml_dsa;
 use crate::pem;
 
 /// Modulus length in bytes of a 2048-bit RSA key.
@@ -21,6 +23,13 @@ const RSA_2048_MODULUS_LEN: usize = 256;
 const RSA_3072_MODULUS_LEN: usize = 384;
 /// Modulus length in bytes of a 4096-bit RSA key.
 const RSA_4096_MODULUS_LEN: usize = 512;
+/// Why [`PrivateKeyMaterial::from_pkcs8_der`] rejects a key of an unsupported algorithm.
+#[cfg(not(feature = "ml-dsa"))]
+const UNSUPPORTED_ALGORITHM: &str = "not an ECDSA P-256/P-384, Ed25519 or RSA PKCS#8 private key";
+/// Why [`PrivateKeyMaterial::from_pkcs8_der`] rejects a key of an unsupported algorithm.
+#[cfg(feature = "ml-dsa")]
+const UNSUPPORTED_ALGORITHM: &str =
+    "not an ECDSA P-256/P-384, Ed25519, RSA or ML-DSA PKCS#8 private key";
 
 /// Private key material, holding the PKCS#8 DER bytes in a [`SecretBox`].
 ///
@@ -37,6 +46,8 @@ pub struct PrivateKeyMaterial {
 
 impl PrivateKeyMaterial {
     /// Generates a new private key from the system random number source.
+    ///
+    /// An ML-DSA key is encoded in the seed format, which RFC 9881 §6 recommends.
     ///
     /// # Errors
     ///
@@ -62,6 +73,10 @@ impl PrivateKeyMaterial {
             KeyAlgorithm::Rsa2048 => generate_rsa(KeySize::Rsa2048).map_err(failed)?,
             KeyAlgorithm::Rsa3072 => generate_rsa(KeySize::Rsa3072).map_err(failed)?,
             KeyAlgorithm::Rsa4096 => generate_rsa(KeySize::Rsa4096).map_err(failed)?,
+            #[cfg(feature = "ml-dsa")]
+            KeyAlgorithm::MlDsa44 | KeyAlgorithm::MlDsa65 | KeyAlgorithm::MlDsa87 => {
+                ml_dsa::generate(algorithm).map_err(failed)?
+            }
         };
         Ok(Self {
             algorithm,
@@ -70,6 +85,9 @@ impl PrivateKeyMaterial {
     }
 
     /// Loads a private key from PKCS#8 DER bytes and detects its algorithm.
+    ///
+    /// With the `ml-dsa` feature, ML-DSA keys load in any of the formats of RFC 9881 §6: seed,
+    /// expanded key or both. The bytes are kept as they are.
     ///
     /// # Errors
     ///
@@ -146,9 +164,13 @@ fn detect_algorithm(der: &[u8]) -> Result<KeyAlgorithm, CryptoError> {
     if Ed25519KeyPair::from_pkcs8_maybe_unchecked(der).is_ok() {
         return Ok(KeyAlgorithm::Ed25519);
     }
+    #[cfg(feature = "ml-dsa")]
+    if let Some(algorithm) = ml_dsa::detect(der) {
+        return Ok(algorithm);
+    }
     let Ok(rsa) = RsaKeyPair::from_pkcs8(der) else {
         return Err(CryptoError::UnsupportedKey {
-            reason: "not an ECDSA P-256/P-384, Ed25519 or RSA PKCS#8 private key",
+            reason: UNSUPPORTED_ALGORITHM,
         });
     };
     match rsa.public_modulus_len() {

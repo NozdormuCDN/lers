@@ -22,6 +22,9 @@ use crate::private_key_material::PrivateKeyMaterial;
 
 /// Prefix byte of an uncompressed elliptic curve point (SEC 1 §2.3.3).
 const UNCOMPRESSED_POINT_TAG: u8 = 0x04;
+/// Why [`AcmeSigner::new`] rejects a key that lers uses for certificates only.
+const CERTIFICATE_KEY_ONLY: &str =
+    "lers uses ML-DSA keys for certificates only and does not sign ACME requests with them";
 
 /// Signer for an ACME account key.
 ///
@@ -29,6 +32,7 @@ const UNCOMPRESSED_POINT_TAG: u8 = 0x04;
 /// computed up front, so signing and deriving key authorizations never parse it again.
 pub struct AcmeSigner {
     key: PrivateKeyMaterial,
+    jws_algorithm: JwsAlgorithm,
     key_pair: SigningKeyPair,
     jwk: Jwk,
     thumbprint: JwkThumbprint,
@@ -45,13 +49,21 @@ impl AcmeSigner {
     ///
     /// # Errors
     ///
-    /// Returns [`CryptoError::UnsupportedKey`] if aws-lc-rs cannot parse the private key, and
-    /// [`CryptoError::Json`] if the JWK cannot be serialized.
+    /// Returns [`CryptoError::UnsupportedKey`] for an ML-DSA key, which lers uses for certificates
+    /// only, and if aws-lc-rs cannot parse the key. Returns [`CryptoError::Json`] if the JWK
+    /// cannot be serialized.
     pub fn new(key: PrivateKeyMaterial) -> Result<Self, CryptoError> {
+        let jws_algorithm = key
+            .algorithm()
+            .jws_algorithm()
+            .ok_or(CryptoError::UnsupportedKey {
+                reason: CERTIFICATE_KEY_ONLY,
+            })?;
         let (key_pair, jwk) = parse_key_pair(&key)?;
         let thumbprint = jwk_thumbprint(&jwk)?;
         Ok(Self {
             key,
+            jws_algorithm,
             key_pair,
             jwk,
             thumbprint,
@@ -76,7 +88,7 @@ impl AcmeSigner {
     /// Returns the JWS signature algorithm.
     #[must_use]
     pub fn jws_algorithm(&self) -> JwsAlgorithm {
-        self.key.algorithm().jws_algorithm()
+        self.jws_algorithm
     }
 
     /// Returns the JWK of the account public key.
@@ -313,6 +325,12 @@ fn parse_key_pair(key: &PrivateKeyMaterial) -> Result<(SigningKeyPair, Jwk), Cry
             let components = PublicKeyComponents::<Vec<u8>>::from(key_pair.public_key());
             let jwk = Jwk::from_rsa_components(&components.n, &components.e);
             Ok((SigningKeyPair::Rsa(key_pair), jwk))
+        }
+        #[cfg(feature = "ml-dsa")]
+        KeyAlgorithm::MlDsa44 | KeyAlgorithm::MlDsa65 | KeyAlgorithm::MlDsa87 => {
+            Err(CryptoError::UnsupportedKey {
+                reason: CERTIFICATE_KEY_ONLY,
+            })
         }
     }
 }

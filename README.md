@@ -33,7 +33,7 @@ deploy hooks.
 |---|---|
 | `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI) |
 | `lers-http` | `HttpTransport` trait and the default `ReqwestTransport` (reqwest + rustls on aws-lc-rs), shared by the ACME client and the DNS providers |
-| `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates |
+| `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates; ML-DSA certificate keys with the `ml-dsa` feature |
 | `lers-dns` | `DnsProvider` trait, provider registry and zone discovery; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
 | `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore` |
@@ -93,6 +93,13 @@ kind.
 `ec-p256`, `ed25519`, `rsa2048` and `rsa4096` are also available. CA support for Ed25519
 certificate keys varies.
 
+With the `ml-dsa` cargo feature, which `lers-cli` passes on to `lers-crypto`, certificate keys
+can also be ML-DSA (FIPS 204): `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`. New keys are saved in
+the seed format that RFC 9881 recommends, and keys in any of its three private key formats can
+be loaded. lers does not sign ACME requests with ML-DSA keys, so they cannot be account keys.
+The feature is off by default. Its tests check keys, CSRs and certificates against the examples
+in RFC 9881; none of them involves a CA.
+
 ## Development gates
 
 CI (`.github/workflows/ci.yml`) runs exactly these commands with toolchain 1.99.0 (pinned in
@@ -108,6 +115,8 @@ cargo clippy -p lers-dns --all-targets --no-default-features --features provider
 cargo clippy -p lers-dns --all-targets --no-default-features --features provider-alidns -- -D warnings
 cargo clippy -p lers-dns --all-targets --no-default-features --features provider-dnspod -- -D warnings
 cargo clippy -p lers-dns --all-targets --no-default-features --features provider-route53 -- -D warnings
+cargo clippy -p lers-crypto --all-targets -- -D warnings
+cargo clippy -p lers-cli --all-targets -- -D warnings
 cargo test --workspace --all-features      # on Linux and macOS
 cargo run --bin lers -- --help
 cargo run --bin lers -- daemon --help
@@ -138,9 +147,9 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 
 ## Roadmap
 
-- Post-quantum certificates: ML-DSA keys and Merkle Tree Certificates, including landmark-relative
-  certificates (draft-ietf-plants-merkle-tree-certs). Let's Encrypt aims to make MTCs generally
-  available in early February 2027.
+- Post-quantum certificates for the ML-DSA keys of the `ml-dsa` feature: Merkle Tree
+  Certificates, including landmark-relative certificates (draft-ietf-plants-merkle-tree-certs).
+  Let's Encrypt aims to make MTCs generally available in early February 2027.
 - Waiting until a DNS-01 record is visible on the authoritative name servers of its zone before
   the CA is asked to validate it. Today only the Route 53 provider waits, until Route 53 reports
   that its own name servers have applied the change.
