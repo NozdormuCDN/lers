@@ -1,14 +1,16 @@
 //! `lers-dns` contract tests: registry construction, the memory provider and the exec provider.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::net::IpAddr;
 use std::num::NonZeroU64;
+use std::path::Path;
 use std::slice;
 use std::time::{Duration, Instant};
 
 use lers_dns::{
     ConcurrencyPolicy, DnsError, DnsProvider, DynDnsProvider, ExecDnsConfig, ExecDnsProvider,
-    MemoryDnsProvider, ProviderRegistry, ZoneLocator,
+    MemoryDnsProvider, ProviderConfig, ProviderRegistry, ZoneLocator,
 };
 use lers_proto::{Dns01TxtValue, DnsName, Fqdn};
 use secrecy::{ExposeSecret, SecretString};
@@ -54,6 +56,11 @@ fn txt_value(byte: u8) -> Dns01TxtValue {
     Dns01TxtValue::from_digest(&[byte; 32])
 }
 
+/// Quotes a path as a TOML string.
+fn toml_string(path: &Path) -> String {
+    toml::Value::String(path.display().to_string()).to_string()
+}
+
 fn sh_config(script: &str, timeout_secs: NonZeroU64) -> ExecDnsConfig {
     ExecDnsConfig {
         command: "/bin/sh".into(),
@@ -79,11 +86,11 @@ async fn registry_builds_builtin_providers_from_toml() {
         "built-in providers are listed in name order"
     );
 
-    let config: toml::Table =
+    let config: ProviderConfig =
         toml::from_str(r#"concurrency = "keyed-by-zone""#).expect("TOML must be valid");
     let provider = registry
         .build("memory", &config)
-        .expect("memory provider must build from a TOML table");
+        .expect("memory provider must build from TOML");
     assert_eq!(provider.name(), "memory");
     assert_eq!(
         provider.concurrency_policy(),
@@ -107,31 +114,109 @@ fn registry_rejects_unknown_kind_and_invalid_config() {
     let registry = ProviderRegistry::with_builtin_providers();
 
     let error = registry
-        .build("route53", toml::Table::new())
+        .build("route53", &ProviderConfig::default())
         .expect_err("an unregistered kind must be rejected");
     assert!(
         matches!(&error, DnsError::UnknownProvider { kind } if kind == "route53"),
         "{error}"
     );
 
-    let config: toml::Table = toml::from_str("unexpected = true").expect("TOML must be valid");
+    let cases = [
+        (
+            "memory",
+            "unexpected = true",
+            "unknown field `unexpected`, expected `concurrency`",
+        ),
+        (
+            "exec",
+            "command = \"/bin/true\"\ntimeout_secs = 0",
+            "`timeout_secs`: invalid value: integer `0`, expected a nonzero u64",
+        ),
+        (
+            "exec",
+            "command = \"/bin/true\"\n[env]\nAPI_TOKEN = 5",
+            "`env.API_TOKEN`: invalid type: integer `5`, expected a string",
+        ),
+        (
+            "exec",
+            "command = \"/bin/true\"\nconcurrency = \"s3cr3t\"",
+            "`concurrency`: unknown variant, expected one of `parallel`, `keyed-by-zone`, \
+             `global-serial`",
+        ),
+    ];
+    for (kind, text, message) in cases {
+        let config: ProviderConfig = toml::from_str(text).expect("TOML must be valid");
+        let error = registry
+            .build(kind, &config)
+            .expect_err("an invalid configuration must be rejected");
+        assert!(
+            matches!(&error, DnsError::InvalidConfig { kind: rejected, source }
+                if rejected == kind && source.to_string() == message),
+            "{text}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn registry_reads_no_file_references_until_they_are_resolved() {
+    let dir = tempfile::tempdir().expect("a temporary directory must be created");
+    let path = dir.path().join("concurrency");
+    fs::write(&path, "keyed-by-zone\n").expect("the setting file must be written");
+    let mut config: ProviderConfig =
+        toml::from_str(&format!("concurrency_file = {}", toml_string(&path)))
+            .expect("TOML must be valid");
+    let registry = ProviderRegistry::with_builtin_providers();
+
     let error = registry
         .build("memory", &config)
-        .expect_err("unknown fields must be rejected");
+        .expect_err("the registry must not read the file");
     assert!(
-        matches!(&error, DnsError::InvalidConfig { kind, .. } if kind == "memory"),
-        "{error}"
+        matches!(&error, DnsError::InvalidConfig { source, .. }
+            if source.to_string().starts_with("unknown field `concurrency_file`")),
+        "{error:?}"
     );
 
-    let config: toml::Table =
-        toml::from_str("command = \"/bin/true\"\ntimeout_secs = 0").expect("TOML must be valid");
-    let error = registry
-        .build("exec", &config)
-        .expect_err("a zero timeout must be rejected at parse time");
-    assert!(
-        matches!(&error, DnsError::InvalidConfig { kind, .. } if kind == "exec"),
-        "{error}"
+    config
+        .resolve_file_references()
+        .expect("the file reference must resolve");
+    let provider = registry
+        .build("memory", &config)
+        .expect("the setting from the file must be valid");
+    assert_eq!(
+        provider.concurrency_policy(),
+        ConcurrencyPolicy::KeyedByZone
     );
+}
+
+/// Credentials can stay out of the configuration: the hook gets the token from a file reference.
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_provider_receives_credentials_from_files() {
+    let dir = tempfile::tempdir().expect("a temporary directory must be created");
+    let script = dir.path().join("hook.sh");
+    fs::write(&script, ENV_CHECK_SCRIPT).expect("the hook must be written");
+    let token = dir.path().join("token");
+    fs::write(&token, "s3cr3t-token\n").expect("the token file must be written");
+    let mut config: ProviderConfig = toml::from_str(&format!(
+        "command = \"/bin/sh\"\nargs = [{}]\npath = \"/usr/bin:/bin\"\n\
+         [env]\nLERS_TEST_TOKEN_file = {}\n",
+        toml_string(&script),
+        toml_string(&token)
+    ))
+    .expect("TOML must be valid");
+    config
+        .resolve_file_references()
+        .expect("the token file must be readable");
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("s3cr3t-token"), "{debug}");
+
+    let provider = ProviderRegistry::with_builtin_providers()
+        .build("exec", &config)
+        .expect("the exec provider must build");
+    provider
+        .present(&challenge_fqdn("example.com"), &txt_value(7))
+        .await
+        .expect("the hook must receive the token from the file");
 }
 
 #[tokio::test]

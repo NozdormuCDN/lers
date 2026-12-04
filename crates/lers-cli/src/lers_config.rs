@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use lers_core::{AriUsage, CertificateSpec, RenewalPolicy, TermsOfService};
 use lers_crypto::KeyAlgorithm;
-use lers_dns::{DynDnsProvider, ProviderRegistry};
+use lers_dns::{DynDnsProvider, ProviderConfig, ProviderRegistry};
 use lers_storage::{AccountId, CertName};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -111,7 +111,7 @@ pub(crate) struct DnsProviderSettings {
     pub(crate) kind: String,
     /// Configuration passed to the provider.
     #[serde(default)]
-    pub(crate) config: toml::Table,
+    pub(crate) config: ProviderConfig,
 }
 
 /// `[[tenant]]`: one ACME account and its certificates.

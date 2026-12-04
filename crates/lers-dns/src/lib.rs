@@ -5,14 +5,17 @@
 //! - [`DynDnsProvider`]: a dynamic-dispatch handle erased through a private blanket impl, so a
 //!   single process can hold hundreds of instances of the same vendor, each with its own
 //!   credentials.
-//! - [`ProviderRegistry`]: builds instances by name from JSON/TOML config; Cargo features control
-//!   which built-in providers are compiled in.
+//! - [`ProviderRegistry`]: builds instances by name from a [`ProviderConfig`], a tree of settings
+//!   read from TOML, JSON or another format, whose strings are zeroized on drop. Cargo features
+//!   control which built-in providers are compiled in.
 //! - [`ZoneLocator`]: hickory-based authoritative zone discovery and CNAME following.
 //!
 //! This crate never reads process environment variables: every instance receives its credentials
 //! through an explicit `Config` struct.
 
 mod concurrency_policy;
+mod config_deserializer;
+mod config_error;
 mod dns_error;
 mod dns_provider;
 mod dyn_dns_provider;
@@ -21,10 +24,12 @@ mod exec_dns_provider;
 #[cfg(feature = "provider-memory")]
 mod memory_dns_provider;
 mod propagation;
+mod provider_config;
 mod provider_registry;
 mod zone_locator;
 
 pub use concurrency_policy::ConcurrencyPolicy;
+pub use config_error::ConfigError;
 pub use dns_error::DnsError;
 pub use dns_provider::DnsProvider;
 pub use dyn_dns_provider::DynDnsProvider;
@@ -33,5 +38,6 @@ pub use exec_dns_provider::{ExecDnsConfig, ExecDnsProvider};
 #[cfg(feature = "provider-memory")]
 pub use memory_dns_provider::{MemoryDnsConfig, MemoryDnsProvider};
 pub use propagation::Propagation;
+pub use provider_config::ProviderConfig;
 pub use provider_registry::{ConfigurableProvider, ProviderInfo, ProviderRegistry};
 pub use zone_locator::ZoneLocator;

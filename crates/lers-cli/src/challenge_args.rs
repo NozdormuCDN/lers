@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use lers_dns::{DynDnsProvider, ProviderRegistry};
+use lers_dns::{DynDnsProvider, ProviderConfig, ProviderRegistry};
 use lers_proto::{ChallengeType, SubjectId};
 use zeroize::Zeroizing;
 
@@ -121,7 +121,7 @@ impl ChallengeArgs {
 fn dns_provider(kind: &str, config: Option<&Path>) -> Result<DynDnsProvider, CliError> {
     let config = match config {
         Some(path) => read_provider_config(path)?,
-        None => toml::Table::new(),
+        None => ProviderConfig::default(),
     };
     ProviderRegistry::with_builtin_providers()
         .build(kind, &config)
@@ -133,7 +133,7 @@ fn dns_provider(kind: &str, config: Option<&Path>) -> Result<DynDnsProvider, Cli
 
 /// Reads a DNS provider configuration file. The content may contain credentials, so the buffer is
 /// zeroized on drop.
-fn read_provider_config(path: &Path) -> Result<toml::Table, CliError> {
+fn read_provider_config(path: &Path) -> Result<ProviderConfig, CliError> {
     let text = Zeroizing::new(
         fs::read_to_string(path).map_err(|source| CliError::ReadFile {
             path: path.to_owned(),

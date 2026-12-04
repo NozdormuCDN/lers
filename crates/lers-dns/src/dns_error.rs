@@ -4,6 +4,8 @@ use std::time::Duration;
 use lers_proto::ProtoError;
 use thiserror::Error;
 
+use crate::config_error::ConfigError;
+
 /// Errors returned by DNS providers, the registry and the resolver.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -39,14 +41,15 @@ pub enum DnsError {
         /// Requested provider kind.
         kind: String,
     },
-    /// The provider config could not be deserialized or contains invalid values.
+    /// The provider configuration does not fit the provider's `Config` type or holds an invalid
+    /// value.
     #[error("invalid configuration for DNS provider `{kind}`")]
     InvalidConfig {
         /// Provider kind.
         kind: String,
-        /// Deserialization error.
+        /// What is wrong, and with which setting. Boxed to keep `DnsError` small.
         #[source]
-        source: serde_json::Error,
+        source: Box<ConfigError>,
     },
     /// A DNS query failed.
     #[error("failed to resolve `{name}`: {message}")]
