@@ -34,7 +34,7 @@ deploy hooks.
 | `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI) |
 | `lers-http` | `HttpTransport` trait and the default `ReqwestTransport` (reqwest + rustls on aws-lc-rs), shared by the ACME client and the DNS providers |
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates |
-| `lers-dns` | `DnsProvider` trait, provider registry, built-in `memory` and `exec` providers, propagation checks |
+| `lers-dns` | `DnsProvider` trait, provider registry and zone discovery; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
 | `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore` |
 | `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload |
@@ -43,6 +43,28 @@ deploy hooks.
 The CLI configuration format is documented in [`examples/lers.example.toml`](examples/lers.example.toml).
 The CLI and `FsStore` support Unix only, because they rely on POSIX permission bits, atomic
 renames and Unix signals.
+
+## DNS providers
+
+Each DNS provider is a cargo feature of `lers-dns`, and the `lers` binary includes all of them;
+`lers dns list` shows the providers of a build.
+
+| `kind` | Feature | DNS service | Credentials |
+|---|---|---|---|
+| `memory` | `provider-memory` (default) | None: the records stay in process memory, for tests and dry runs | None |
+| `exec` | `provider-exec` (default) | Any, through an external program | Whatever the program needs, passed in its environment |
+| `cloudflare` | `provider-cloudflare` | Cloudflare, API v4 | API token |
+| `alidns` | `provider-alidns` | Alibaba Cloud DNS | AccessKey ID and secret, and an STS token with temporary credentials |
+| `dnspod` | `provider-dnspod` | DNSPod (Tencent Cloud), API 3.0 | SecretId and SecretKey, and a token with temporary credentials |
+| `route53` | `provider-route53` | Amazon Route 53 | Access key ID and secret access key, and a session token with temporary credentials |
+
+The cloud providers keep the other TXT values of a record name, so the challenges of a domain and
+of its wildcard can be in place at the same time. They find the zone of a record among the zones
+that the credentials can manage, unless the configuration names it, which the Cloudflare and Route
+53 providers allow. They retry rate limits and transient failures. The request signatures of
+Alibaba Cloud (ACS3), Tencent Cloud (TC3) and AWS (Signature Version 4) are built on aws-lc-rs and
+checked against published test vectors. The example configuration describes the settings of each
+kind.
 
 ## Security baseline
 
@@ -119,4 +141,6 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 - Post-quantum certificates: ML-DSA keys and Merkle Tree Certificates, including landmark-relative
   certificates (draft-ietf-plants-merkle-tree-certs). Let's Encrypt aims to make MTCs generally
   available in early February 2027.
-- Cloud DNS providers.
+- Waiting until a DNS-01 record is visible on the authoritative name servers of its zone before
+  the CA is asked to validate it. Today only the Route 53 provider waits, until Route 53 reports
+  that its own name servers have applied the change.

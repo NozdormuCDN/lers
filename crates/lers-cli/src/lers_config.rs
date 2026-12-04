@@ -732,12 +732,17 @@ kind = "memory"
         let names: Vec<&str> = config.certificate_names().map(CertName::as_str).collect();
         assert_eq!(
             names,
-            ["www.example.com", "_.example.com", "api.partner.example"]
+            [
+                "www.example.com",
+                "_.example.com",
+                "example.org",
+                "api.partner.example"
+            ]
         );
         let providers = config.build_dns_providers(&ProviderRegistry::with_builtin_providers())?;
         assert_eq!(
             providers.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["corp-dns"]
+            ["corp-dns", "public-dns"]
         );
         assert_eq!(config.renewal.policy(), RenewalPolicy::default());
         assert_eq!(config.daemon.check_interval(), Duration::from_secs(3600));
@@ -750,6 +755,10 @@ kind = "memory"
         let summary = String::from_utf8_lossy(&summary);
         assert!(
             summary.contains("dns-01 (DNS provider corp-dns)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("dns-01 (DNS provider public-dns)"),
             "{summary}"
         );
         assert!(

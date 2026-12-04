@@ -64,6 +64,34 @@ DNS_API_TOKEN = "replace-me"
 # Or keep the token out of this file:
 # DNS_API_TOKEN_file = "/etc/lers/dns-api-token"
 
+# A cloud DNS API. The cloud kinds keep the other TXT values of a record name, so the challenges
+# of a domain and of its wildcard, which share one record name, can be in place at the same time.
+[[dns_provider]]
+name = "public-dns"
+kind = "cloudflare"
+
+[dns_provider.config]
+# API token with the DNS:Edit permission on the zones, and Zone:Read to find a zone by name.
+api_token = "replace-me"
+# Or keep the token out of this file:
+# api_token_file = "/etc/lers/cloudflare-token"
+# ID of the zone, which saves looking it up by name:
+# zone_id = "023e105f4ecef8ad9ca31a8372d0c353"
+#
+# The other cloud kinds take these credentials, each of which can be kept in a file as well:
+# - alidns (Alibaba Cloud DNS): access_key_id and access_key_secret, plus security_token with
+#   temporary credentials from STS.
+# - dnspod (DNSPod, Tencent Cloud): secret_id and secret_key, plus token with temporary
+#   credentials. On the international site, set endpoint = "dnspod.intl.tencentcloudapi.com".
+# - route53 (Amazon Route 53): access_key_id and secret_access_key, plus session_token with
+#   temporary credentials. hosted_zone_id saves looking the zone up. In the China Regions, set
+#   endpoint = "route53.amazonaws.com.cn" and region = "cn-northwest-1"; in AWS GovCloud (US),
+#   endpoint = "route53.us-gov.amazonaws.com" and region = "us-gov-west-1". After a change, the
+#   provider waits until Route 53 has applied it on all of its name servers, for at most
+#   propagation_timeout_secs (default 120).
+# Every cloud kind also takes ttl, the TTL of the TXT records in seconds, and timeout_secs, the
+# timeout of one API request (default 30).
+
 # Programs to run after a certificate was issued or renewed, for example to reload the web server
 # that uses it. A hook runs as <command> <args...> in an empty environment that holds only PATH,
 # the variables declared in `env` and these: LERS_TENANT, LERS_CERT_NAME, LERS_CERT_DIR,
@@ -116,6 +144,13 @@ subjects = ["*.example.com"]
 challenge = "dns-01"
 dns_provider = "corp-dns"
 key_type = "ec-p384"
+
+[[tenant.certificate]]
+name = "example.org"
+# Both challenges use the record name _acme-challenge.example.org.
+subjects = ["example.org", "*.example.org"]
+challenge = "dns-01"
+dns_provider = "public-dns"
 
 [[tenant]]
 name = "partner"
