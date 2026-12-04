@@ -5,20 +5,16 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use lers_core::{AriUsage, RenewalDecision, RenewalPolicy};
-use lers_crypto::KeyAlgorithm;
-use lers_dns::ProviderRegistry;
-use lers_proto::SubjectId;
 use lers_storage::{CertMetadata, CertName, CertStore, CertificateBundle, FsStore};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use time::OffsetDateTime;
-use zeroize::Zeroizing;
 
 use crate::account_args::AccountArgs;
-use crate::challenge_kind::ChallengeKind;
+use crate::cert_issue::IssueArgs;
 use crate::cli_error::CliError;
-use crate::key_type::KeyType;
-use crate::lers_config::ConfigIssue;
+use crate::remote_address::RemoteAddress;
+use crate::remote_certificate;
 use crate::report;
 use crate::revoke_reason::RevokeReason;
 use crate::storage_args::StorageArgs;
@@ -27,47 +23,14 @@ use crate::trust_args::TrustArgs;
 /// Certificate subcommands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum CertCommand {
-    /// Request a new certificate
+    /// Request a new certificate and save it to the storage directory
     Issue(IssueArgs),
     /// Check whether certificates need renewal, by remaining days or the CA's ARI suggested window
     Renew(RenewArgs),
     /// Revoke a certificate
     Revoke(RevokeArgs),
-    /// Show certificate metadata and renewal decisions offline
+    /// Show certificate metadata and renewal decisions, from storage, a file or a TLS server
     Inspect(InspectArgs),
-}
-
-/// `lers cert issue`.
-#[derive(Debug, Args)]
-pub(crate) struct IssueArgs {
-    /// Domain name, wildcard or IP address to include; may be repeated
-    ///
-    /// The first value determines the certificate name.
-    #[arg(short = 'd', long = "domain", value_name = "DOMAIN", required = true)]
-    domains: Vec<SubjectId>,
-    /// Challenge type
-    #[arg(long, value_enum, default_value_t = ChallengeKind::Http01)]
-    challenge: ChallengeKind,
-    /// DNS provider kind for dns-01; see `lers dns list`
-    #[arg(long, value_name = "KIND", required_if_eq("challenge", "dns"))]
-    dns_provider: Option<String>,
-    /// DNS provider configuration file (TOML)
-    ///
-    /// The whole file is the provider's configuration table.
-    #[arg(long, value_name = "FILE", requires = "dns_provider")]
-    dns_config: Option<PathBuf>,
-    /// Certificate private key algorithm
-    #[arg(long, value_enum, value_name = "ALGORITHM", default_value_t = KeyType::CERTIFICATE_DEFAULT)]
-    key_type: KeyType,
-    /// ACME profile; the CA must advertise it in its directory
-    #[arg(long, value_name = "NAME")]
-    profile: Option<String>,
-    #[command(flatten)]
-    account: AccountArgs,
-    #[command(flatten)]
-    storage: StorageArgs,
-    #[command(flatten)]
-    trust: TrustArgs,
 }
 
 /// `lers cert renew`.
@@ -114,11 +77,21 @@ pub(crate) struct RevokeArgs {
 #[derive(Debug, Args)]
 pub(crate) struct InspectArgs {
     /// Certificate name; omit to list every certificate in the storage directory
-    #[arg(long, short = 'n', value_name = "NAME", conflicts_with = "file")]
+    #[arg(long, short = 'n', value_name = "NAME", conflicts_with_all = ["file", "remote"])]
     name: Option<CertName>,
     /// Read a PEM certificate chain file directly instead of the storage directory
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "remote")]
     file: Option<PathBuf>,
+    /// Connect to this TLS server and show the certificate it presents (port 443 by default;
+    /// write an IPv6 address with a port as `[2001:db8::1]:8443`)
+    ///
+    /// The chain is shown even when it is not trusted, together with the reason.
+    #[arg(long, value_name = "HOST[:PORT]")]
+    remote: Option<RemoteAddress>,
+    /// With `--remote`, trust only the root certificates in this PEM file instead of the system
+    /// trust store
+    #[arg(long, value_name = "FILE", requires = "remote")]
+    ca_bundle: Option<PathBuf>,
     #[command(flatten)]
     storage: StorageArgs,
 }
@@ -132,68 +105,6 @@ impl CertCommand {
             Self::Revoke(args) => args.run(out).await,
             Self::Inspect(args) => args.run(out).await,
         }
-    }
-}
-
-impl IssueArgs {
-    /// Validates the arguments and prints the issuance plan; the full issuance flow is not
-    /// implemented yet.
-    async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
-        self.challenge.check_subjects(&self.domains)?;
-        self.challenge
-            .check_dns_provider(self.dns_provider.is_some())?;
-        let provider = match &self.dns_provider {
-            Some(kind) => {
-                let config = match &self.dns_config {
-                    Some(path) => read_provider_config(path)?,
-                    None => toml::Table::new(),
-                };
-                let provider = ProviderRegistry::with_builtin_providers()
-                    .build(kind, &config)
-                    .map_err(|source| CliError::DnsProvider {
-                        name: kind.clone(),
-                        source,
-                    })?;
-                Some(provider)
-            }
-            None => None,
-        };
-        let store = self.storage.store();
-        let account = self.account.load(&store).await?;
-        let name = self.domains.first().map_or_else(
-            || "-".to_owned(),
-            |first| CertName::from_subject(first).to_string(),
-        );
-        let provider = provider
-            .map(|provider| format!(" (DNS provider {})", provider.name()))
-            .unwrap_or_default();
-        writeln!(out, "Issuance plan")?;
-        writeln!(out, "  Certificate name  {name}")?;
-        writeln!(out, "  Subjects          {}", report::join(&self.domains))?;
-        writeln!(
-            out,
-            "  Challenge type    {}{provider}",
-            self.challenge.challenge_type()
-        )?;
-        writeln!(
-            out,
-            "  Key algorithm     {}",
-            KeyAlgorithm::from(self.key_type)
-        )?;
-        writeln!(
-            out,
-            "  Profile           {}",
-            self.profile.as_deref().unwrap_or("-")
-        )?;
-        writeln!(
-            out,
-            "  Account           {} ({})",
-            self.account.account, account.directory
-        )?;
-        writeln!(out, "  Trust anchors     {}", self.trust.describe())?;
-        Err(CliError::NotYetImplemented {
-            feature: "the full issuance flow",
-        })
     }
 }
 
@@ -245,6 +156,9 @@ impl RenewArgs {
         if due > 0 {
             return Err(CliError::NotYetImplemented {
                 feature: "renewal issuance",
+                workaround: Some(
+                    "until then, `lers cert issue --force` issues a replacement certificate",
+                ),
             });
         }
         Ok(())
@@ -282,6 +196,29 @@ impl InspectArgs {
             ari: AriUsage::Ignore,
             ..RenewalPolicy::default()
         };
+        if let Some(address) = &self.remote {
+            let trust = TrustArgs::new(self.ca_bundle.clone());
+            let chain =
+                remote_certificate::fetch_chain(address, trust.anchors()?.verifier()?).await?;
+            let metadata = CertMetadata::from_leaf_der(chain.leaf.as_ref())?;
+            let decision = policy.decide(&metadata, None, now, 0);
+            report::certificate(out, &address.to_string(), &metadata, &decision, now)?;
+            let count = chain.intermediates.len() + 1;
+            writeln!(
+                out,
+                "  Chain          {count} {}",
+                if count == 1 {
+                    "certificate"
+                } else {
+                    "certificates"
+                }
+            )?;
+            match &chain.distrust {
+                None => writeln!(out, "  Trusted        yes ({})", trust.describe())?,
+                Some(reason) => writeln!(out, "  Trusted        no: {reason}")?,
+            }
+            return Ok(());
+        }
         if let Some(path) = &self.file {
             let bytes = fs::read(path).map_err(|source| CliError::ReadFile {
                 path: path.clone(),
@@ -340,16 +277,4 @@ fn first_certificate(pem: &[u8], path: &Path) -> Result<CertificateDer<'static>,
             path: path.to_owned(),
         }),
     }
-}
-
-/// Reads a DNS provider configuration file. The content may contain credentials, so the buffer is
-/// zeroized on drop.
-fn read_provider_config(path: &Path) -> Result<toml::Table, CliError> {
-    let text = Zeroizing::new(
-        fs::read_to_string(path).map_err(|source| CliError::ReadFile {
-            path: path.to_owned(),
-            source,
-        })?,
-    );
-    toml::from_str(&text).map_err(|error| ConfigIssue::syntax(&text, &error).at(path))
 }

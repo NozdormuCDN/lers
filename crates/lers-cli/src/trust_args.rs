@@ -18,14 +18,23 @@ pub(crate) struct TrustArgs {
 }
 
 impl TrustArgs {
-    /// Builds the HTTP transport.
-    pub(crate) fn transport(&self) -> Result<ReqwestTransport, CliError> {
-        let trust_anchors = match &self.ca_bundle {
+    /// Trusts the roots in `ca_bundle` only, or the system trust store when it is `None`.
+    pub(crate) fn new(ca_bundle: Option<PathBuf>) -> Self {
+        Self { ca_bundle }
+    }
+
+    /// Loads the trust anchors.
+    pub(crate) fn anchors(&self) -> Result<TrustAnchors, CliError> {
+        Ok(match &self.ca_bundle {
             Some(path) => TrustAnchors::Only(load_roots(path)?),
             None => TrustAnchors::Platform,
-        };
+        })
+    }
+
+    /// Builds the HTTP transport.
+    pub(crate) fn transport(&self) -> Result<ReqwestTransport, CliError> {
         Ok(ReqwestTransport::new(&TransportOptions {
-            trust_anchors,
+            trust_anchors: self.anchors()?,
             ..TransportOptions::default()
         })?)
     }

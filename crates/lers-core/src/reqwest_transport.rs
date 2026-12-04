@@ -28,6 +28,20 @@ pub enum TrustAnchors {
     Only(Vec<CertificateDer<'static>>),
 }
 
+impl TrustAnchors {
+    /// Builds the rustls verifier that checks server certificates against these anchors, on the
+    /// aws-lc-rs provider. [`ReqwestTransport`] verifies the CA's certificate with the same
+    /// verifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Tls`] if the platform verifier cannot be set up or a root certificate
+    /// is invalid.
+    pub fn verifier(&self) -> Result<Arc<dyn ServerCertVerifier>, CoreError> {
+        server_cert_verifier(self, &Arc::new(aws_lc_rs::default_provider()))
+    }
+}
+
 /// Options for [`ReqwestTransport`].
 #[derive(Clone, Debug)]
 pub struct TransportOptions {

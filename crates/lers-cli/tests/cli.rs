@@ -1,61 +1,41 @@
-//! Runs `lers` as a child process to test the command line end to end. The child's environment is
-//! cleared, which also proves that the program does not depend on any environment variable.
+//! Runs `lers` as a child process to test the command line end to end, without a CA.
+
+mod common;
 
 use std::error::Error;
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
 
 use lers_crypto::{KeyAlgorithm, PrivateKeyMaterial};
 use lers_storage::{
     AccountId, AccountStore, CertName, CertStore, CertificateBundle, FsStore, StoredAccount,
 };
-use rcgen::{CertificateParams, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use secrecy::SecretString;
 use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
+use tokio_rustls::TlsAcceptor;
 use url::Url;
 
-type TestResult = Result<(), Box<dyn Error>>;
+use crate::common::{Run, TestResult, lers, path_str};
 
 const EXAMPLE_CONFIG: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/lers.example.toml"
 );
 
-/// Runs `lers` and returns its exit status and output.
-#[expect(
-    clippy::expect_used,
-    reason = "failing to start the program under test fails the test"
-)]
-fn lers(args: &[&str]) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_lers"))
-        .args(args)
-        .env_clear()
-        .output()
-        .expect("failed to start lers");
-    Run::from(output)
-}
-
-struct Run {
-    success: bool,
-    stdout: String,
-    stderr: String,
-}
-
-impl From<Output> for Run {
-    fn from(output: Output) -> Self {
-        Self {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
-    }
-}
-
-fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
-    path.to_str()
-        .ok_or_else(|| "temporary path is not UTF-8".into())
+/// Runs `lers` on a blocking thread, so that servers on the test's runtime keep running.
+async fn lers_async(args: &[&str]) -> Result<Run, Box<dyn Error>> {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    Ok(tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        lers(&args)
+    })
+    .await?)
 }
 
 /// Generates a self-signed certificate chain PEM and a private key PEM, valid for
@@ -90,6 +70,29 @@ async fn save_certificate(
     let bundle = CertificateBundle::try_new(CertName::try_new(name)?, chain, key)?;
     store.save_certificate(&bundle).await?;
     Ok(())
+}
+
+/// Serves `chain` to every TLS client on a local port and returns the port's address.
+async fn serve_tls(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<SocketAddr, Box<dyn Error>> {
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let _ = acceptor.accept(stream).await;
+            });
+        }
+    });
+    Ok(address)
 }
 
 async fn save_account(store: &FsStore) -> TestResult {
@@ -250,15 +253,56 @@ async fn inspect_and_renew_read_the_store() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn issue_help_lists_the_challenge_options() {
+    let run = lers(&["cert", "issue", "--help"]);
+    assert!(run.success, "{}", run.stderr);
+    for option in [
+        "--http-listen",
+        "--webroot",
+        "--alpn-listen",
+        "--dns-provider",
+        "--preferred-chain",
+        "--force",
+    ] {
+        assert!(run.stdout.contains(option), "{}", run.stdout);
+    }
+    assert!(
+        run.stdout.contains("[default: ec-p384]"),
+        "certificate keys must default to P-384: {}",
+        run.stdout
+    );
+}
+
 #[tokio::test]
-async fn issue_validates_inputs_before_reporting_not_implemented() -> TestResult {
+async fn issue_checks_its_inputs_before_contacting_the_ca() -> TestResult {
     let dir = TempDir::new()?;
+    let store = FsStore::new(dir.path());
     let storage = path_str(dir.path())?;
 
     let run = lers(&["cert", "issue", "-d", "*.example.com", "--storage", storage]);
     assert!(!run.success);
     assert!(
         run.stderr.contains("can only be validated with dns-01"),
+        "{}",
+        run.stderr
+    );
+
+    let run = lers(&[
+        "cert",
+        "issue",
+        "-d",
+        "example.com",
+        "--challenge",
+        "alpn",
+        "--webroot",
+        storage,
+        "--storage",
+        storage,
+    ]);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("`--webroot` applies only to http-01"),
         "{}",
         run.stderr
     );
@@ -271,14 +315,40 @@ async fn issue_validates_inputs_before_reporting_not_implemented() -> TestResult
         run.stderr
     );
 
-    save_account(&FsStore::new(dir.path())).await?;
+    save_account(&store).await?;
+    // The port is taken, so the server cannot start; the CA at ca.test is never contacted.
+    let taken = TcpListener::bind("127.0.0.1:0")?;
+    let address = taken.local_addr()?.to_string();
     let run = lers(&[
         "cert",
         "issue",
         "-d",
         "example.com",
+        "--http-listen",
+        &address,
+        "--storage",
+        storage,
+    ]);
+    assert!(!run.success);
+    assert!(
+        run.stderr
+            .contains("failed to start the http-01 challenge server"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains(&format!("failed to listen on {address}")),
+        "{}",
+        run.stderr
+    );
+
+    // DNS-01 needs no listener, so this one gets as far as the unreachable CA.
+    let run = lers(&[
+        "cert",
+        "issue",
         "-d",
-        "*.example.com",
+        "dns.example.com",
         "--challenge",
         "dns",
         "--dns-provider",
@@ -287,27 +357,87 @@ async fn issue_validates_inputs_before_reporting_not_implemented() -> TestResult
         storage,
     ]);
     assert!(!run.success);
-    assert!(run.stdout.contains("Issuance plan"), "{}", run.stdout);
+    assert!(run.stderr.contains("ca.test"), "{}", run.stderr);
+
+    save_certificate(
+        &store,
+        "example.com",
+        &["example.com"],
+        Duration::days(1),
+        Duration::days(90),
+    )
+    .await?;
+    let run = lers(&["cert", "issue", "-d", "example.com", "--storage", storage]);
+    assert!(!run.success);
     assert!(
-        run.stdout.contains("dns-01 (DNS provider memory)"),
+        run.stderr
+            .contains("certificate `example.com` already exists"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("--force"), "{}", run.stderr);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_shows_the_chain_a_tls_server_presents() -> TestResult {
+    let root_key = KeyPair::generate()?;
+    let mut root_params = CertificateParams::new(Vec::<String>::new())?;
+    root_params
+        .distinguished_name
+        .push(DnType::CommonName, "lers test root");
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root = root_params.self_signed(&root_key)?;
+    let leaf_key = KeyPair::generate()?;
+    let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()])?
+        .signed_by(&leaf_key, &Issuer::new(root_params, root_key))?;
+    let address = serve_tls(
+        vec![leaf.der().clone(), root.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+    .await?;
+    let remote = address.to_string();
+
+    let run = lers_async(&["cert", "inspect", "--remote", &remote]).await?;
+    assert!(run.success, "{}", run.stderr);
+    for line in [
+        remote.as_str(),
+        "  Subjects       127.0.0.1",
+        "  Chain          2 certificates",
+    ] {
+        assert!(run.stdout.contains(line), "{}", run.stdout);
+    }
+    assert!(
+        run.stdout.contains("  Trusted        no: "),
+        "the system trust store does not know the test root: {}",
+        run.stdout
+    );
+
+    let dir = TempDir::new()?;
+    let bundle = dir.path().join("root.pem");
+    fs::write(&bundle, root.pem())?;
+    let run = lers_async(&[
+        "cert",
+        "inspect",
+        "--remote",
+        &remote,
+        "--ca-bundle",
+        path_str(&bundle)?,
+    ])
+    .await?;
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.contains("  Trusted        yes ("),
         "{}",
         run.stdout
     );
-    assert!(
-        run.stdout.lines().any(|line| {
-            line.trim_start().starts_with("Key algorithm") && line.ends_with(" ec-p384")
-        }),
-        "certificate keys must default to P-384: {}",
-        run.stdout
-    );
+
+    let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
+    let run = lers_async(&["cert", "inspect", "--remote", &closed]).await?;
+    assert!(!run.success);
     assert!(
         run.stderr
-            .contains("the full issuance flow is not implemented yet"),
-        "{}",
-        run.stderr
-    );
-    assert!(
-        run.stderr.contains("planned for a future release"),
+            .contains(&format!("failed to connect to {closed}")),
         "{}",
         run.stderr
     );

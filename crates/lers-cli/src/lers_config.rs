@@ -434,7 +434,11 @@ impl CertificateSettings {
             .check_subjects(self.subjects.iter().map(ConfigSubject::get))
             .map_err(|error| error.to_string())?;
         self.challenge
-            .check_dns_provider(self.dns_provider.is_some())
+            .check_option(
+                "dns_provider",
+                ChallengeKind::Dns01,
+                self.dns_provider.is_some(),
+            )
             .map_err(|error| error.to_string())?;
         match (self.challenge, self.dns_provider.as_deref()) {
             (ChallengeKind::Dns01, None) => Err("dns-01 requires setting dns_provider".to_owned()),
