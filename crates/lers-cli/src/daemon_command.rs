@@ -87,7 +87,7 @@ fn log_event(event: &DaemonEvent<'_>) {
         ),
         DaemonEvent::CertificateMissing { name } => tracing::warn!(
             certificate = %name,
-            "certificate not found in storage; automatic initial issuance is planned for Phase 2"
+            "certificate not found in storage; automatic initial issuance is not implemented yet"
         ),
         DaemonEvent::PublishFailed { name, error } => {
             tracing::error!(certificate = %name, error = %error, "failed to publish certificate");
@@ -104,7 +104,7 @@ fn log_event(event: &DaemonEvent<'_>) {
         DaemonEvent::RenewalDue { name, reason } => tracing::warn!(
             certificate = %name,
             reason = report::reason(*reason),
-            "certificate is due for renewal; automatic renewal issuance is planned for Phase 2"
+            "certificate is due for renewal; automatic renewal issuance is not implemented yet"
         ),
         DaemonEvent::ConfigReloaded { certificates } => {
             tracing::info!(certificates = *certificates, "configuration reloaded");

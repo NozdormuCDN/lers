@@ -5,11 +5,11 @@ inspired by [lego](https://github.com/go-acme/lego) but is not a port: protocol 
 typestates, inputs are parsed into validated newtypes, secrets are zeroized, and every tenant
 is configured explicitly, so one process can serve many accounts and CAs.
 
-**Status: Phase 1 (foundation).** The library crates cover the whole issuance path: account
+**Status: early development.** The library crates cover the whole issuance path: account
 registration, orders, DNS-01 / HTTP-01 / TLS-ALPN-01 challenges, finalization, download, ARI,
 revocation and account deactivation. The Pebble end-to-end test runs that path with DNS-01. In
 the CLI, `cert issue`, issuing due renewals and `account key-rollover` print their plan and then
-stop with a "not implemented yet" error; they arrive in Phase 2. The daemon already loads stored
+stop with a "not implemented yet" error (see the roadmap below). The daemon already loads stored
 certificates into `CertWatch` channels for hot reload, schedules renewal checks and reloads its
 configuration on SIGHUP.
 
@@ -82,7 +82,7 @@ cargo test -p lers-core --test pebble -- --ignored
 docker compose -f docker-compose.pebble.yml down
 ```
 
-## Roadmap (Phase 2)
+## Roadmap
 
 - Complete issuance and renewal in the CLI and daemon, including ARI-driven renewal and account
   key rollover.

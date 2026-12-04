@@ -136,8 +136,8 @@ impl CertCommand {
 }
 
 impl IssueArgs {
-    /// Validates the arguments and prints the issuance plan; the full issuance flow arrives in
-    /// Phase 2.
+    /// Validates the arguments and prints the issuance plan; the full issuance flow is not
+    /// implemented yet.
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
         self.challenge.check_subjects(&self.domains)?;
         self.challenge

@@ -251,7 +251,7 @@ async fn inspect_and_renew_read_the_store() -> TestResult {
 }
 
 #[tokio::test]
-async fn issue_validates_inputs_before_reporting_phase_two() -> TestResult {
+async fn issue_validates_inputs_before_reporting_not_implemented() -> TestResult {
     let dir = TempDir::new()?;
     let storage = path_str(dir.path())?;
 
@@ -300,7 +300,17 @@ async fn issue_validates_inputs_before_reporting_phase_two() -> TestResult {
         "certificate keys must default to P-384: {}",
         run.stdout
     );
-    assert!(run.stderr.contains("Phase 2"), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("the full issuance flow is not implemented yet"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("planned for a future release"),
+        "{}",
+        run.stderr
+    );
     Ok(())
 }
 
