@@ -201,6 +201,39 @@ fn inspect_reads_a_pem_file_offline() -> TestResult {
         "{}",
         run.stdout
     );
+
+    // A self-signed certificate has no ARI ID, so the CA is not even contacted.
+    let run = lers(&[
+        "cert",
+        "inspect",
+        "--file",
+        path_str(&path)?,
+        "--server",
+        "https://ca.test/directory",
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.contains(
+            "  ARI window     unavailable: the certificate has no authority key identifier"
+        ),
+        "{}",
+        run.stdout
+    );
+
+    // A CA bundle that cannot be read is an error, not an unavailable window.
+    let missing = dir.path().join("missing.pem");
+    let run = lers(&[
+        "cert",
+        "inspect",
+        "--file",
+        path_str(&path)?,
+        "--server",
+        "https://ca.test/directory",
+        "--ca-bundle",
+        path_str(&missing)?,
+    ]);
+    assert!(!run.success, "{}", run.stdout);
+    assert!(run.stderr.contains("missing.pem"), "{}", run.stderr);
     Ok(())
 }
 
@@ -439,8 +472,10 @@ async fn inspect_shows_the_chain_a_tls_server_presents() -> TestResult {
     root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let root = root_params.self_signed(&root_key)?;
     let leaf_key = KeyPair::generate()?;
-    let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()])?
-        .signed_by(&leaf_key, &Issuer::new(root_params, root_key))?;
+    let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_owned()])?;
+    // The authority key identifier makes up the certificate's ARI ID.
+    leaf_params.use_authority_key_identifier_extension = true;
+    let leaf = leaf_params.signed_by(&leaf_key, &Issuer::new(root_params, root_key))?;
     let address = serve_tls(
         vec![leaf.der().clone(), root.der().clone()],
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
@@ -483,6 +518,30 @@ async fn inspect_shows_the_chain_a_tls_server_presents() -> TestResult {
     );
 
     let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
+    // A CA that cannot be reached is reported in the output; the chain is still shown.
+    let run = lers_async(&[
+        "cert",
+        "inspect",
+        "--remote",
+        &remote,
+        "--server",
+        &format!("https://{closed}/dir"),
+        "--ca-bundle",
+        path_str(&bundle)?,
+    ])
+    .await?;
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.contains("  ARI window     unavailable: "),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("  Trusted        yes ("),
+        "{}",
+        run.stdout
+    );
+
     let run = lers_async(&["cert", "inspect", "--remote", &closed]).await?;
     assert!(!run.success);
     assert!(

@@ -17,7 +17,8 @@ three challenge types: DNS-01 through Pebble's test DNS server, HTTP-01 and TLS-
 the standalone servers in `lers-solver`. In the CLI, `cert issue` obtains a certificate through
 the built-in HTTP-01 server, a webroot, the built-in TLS-ALPN-01 listener or a DNS provider and
 saves it to the storage directory, `cert renew` renews the stored certificates that are due, and
-`cert inspect --remote` shows the certificate a TLS server presents. `account key-rollover` still
+`cert inspect --remote` shows the certificate a TLS server presents; with `--server`, `cert inspect`
+also shows the CA's ARI window for that certificate or for a PEM file. `account key-rollover` still
 stops with a "not implemented yet" error (see the roadmap below). `lers daemon` runs the `Renewer`
 for every certificate in its configuration file: it restores or registers each tenant's account,
 shares one connection to each CA between the tenants that use it, issues missing certificates,

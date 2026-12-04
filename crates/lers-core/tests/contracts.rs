@@ -966,9 +966,14 @@ async fn invalid_orders_are_rejected_at_creation() -> TestResult {
 }
 
 #[tokio::test]
-async fn renewal_info_is_fetched_unsigned_from_the_cert_id_path() -> TestResult {
+async fn renewal_info_is_fetched_unsigned_and_without_an_account() -> TestResult {
     let transport = ScriptedTransport::default();
-    let client = bound_client(&transport).await?;
+    transport.expect(
+        Method::GET,
+        DIRECTORY_URL,
+        Reply::new(StatusCode::OK).json(&directory_json(false)),
+    );
+    let client = connect(&transport, RetryPolicy::default()).await?;
     transport.expect(
         Method::GET,
         "https://ca.test/acme/renewal-info/aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE",
@@ -998,9 +1003,13 @@ async fn renewal_info_is_fetched_unsigned_from_the_cert_id_path() -> TestResult 
         OffsetDateTime::parse("2025-01-03T04:00:00Z", &Rfc3339)?
     );
     let recorded = transport.recorded();
-    let last = recorded.last().ok_or("an ARI request should be recorded")?;
-    assert_eq!(last.method, Method::GET);
-    assert!(last.body.is_empty(), "ARI uses an unsigned GET");
+    assert_eq!(recorded.len(), 2, "the directory, then ARI");
+    assert!(
+        recorded
+            .iter()
+            .all(|request| request.method == Method::GET && request.body.is_empty()),
+        "ARI uses an unsigned GET and needs no nonce"
+    );
     Ok(())
 }
 
