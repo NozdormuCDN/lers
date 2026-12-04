@@ -151,6 +151,14 @@ fn pebble_issues_renews_and_inspects_with_the_cli() -> TestResult {
     assert!(run.success, "{}", run.stderr);
     assert_eq!(serial(&run.stdout), Some(third_serial.as_str()));
 
+    inspect_the_ari_window_of_a_file(
+        &dir.path()
+            .join("certificates")
+            .join(&host)
+            .join("current")
+            .join("fullchain.pem"),
+    )?;
+
     let run = lers(&[
         "cert",
         "inspect",
@@ -219,6 +227,33 @@ fn renew_with_the_cli(host: &str, storage: &str, summary: &str) -> Result<String
         run.stdout
     );
     Ok(serial(&run.stdout).ok_or("no serial number")?.to_owned())
+}
+
+/// Inspects the certificate file `chain`, fetching its ARI window from Pebble without an account.
+fn inspect_the_ari_window_of_a_file(chain: &Path) -> TestResult {
+    let run = lers(&[
+        "cert",
+        "inspect",
+        "--file",
+        path_str(chain)?,
+        "--server",
+        "pebble",
+        "--ca-bundle",
+        MINICA,
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        field(&run.stdout, "ARI window").is_some_and(|window| window.contains(" to ")),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        field(&run.stdout, "Renewal")
+            .is_some_and(|renewal| renewal.ends_with(" (CA's ARI suggested window)")),
+        "{}",
+        run.stdout
+    );
+    Ok(())
 }
 
 #[test]

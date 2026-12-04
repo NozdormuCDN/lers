@@ -2,14 +2,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Subcommand};
-use lers_core::{AriUsage, RenewalPolicy};
+use clap::{ArgGroup, Args, Subcommand};
+use lers_core::{AcmeClient, AriUsage, CoreError, RenewalPolicy, ReqwestTransport, RetryPolicy};
+use lers_proto::RenewalInfo;
 use lers_storage::{CertMetadata, CertName, CertStore, CertificateBundle, FsStore};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use time::OffsetDateTime;
 
 use crate::account_args::AccountArgs;
+use crate::ca_directory::CaDirectory;
 use crate::cert_issue::IssueArgs;
 use crate::cert_renew::RenewArgs;
 use crate::cli_error::CliError;
@@ -35,6 +37,9 @@ pub(crate) enum CertCommand {
     /// Revoke a certificate
     Revoke(RevokeArgs),
     /// Show certificate metadata and renewal decisions, from storage, a file or a TLS server
+    ///
+    /// With `--server`, the CA's ARI suggested window (RFC 9773) for the certificate of `--file`
+    /// or `--remote` is shown too, and the renewal decision follows it.
     Inspect(InspectArgs),
 }
 
@@ -60,6 +65,8 @@ pub(crate) struct RevokeArgs {
 
 /// `lers cert inspect`.
 #[derive(Debug, Args)]
+#[command(group = ArgGroup::new("single").args(["file", "remote"]))]
+#[command(group = ArgGroup::new("network").args(["remote", "server"]).multiple(true))]
 pub(crate) struct InspectArgs {
     /// Certificate name; omit to list every certificate in the storage directory
     #[arg(long, short = 'n', value_name = "NAME", conflicts_with_all = ["file", "remote"])]
@@ -73,9 +80,15 @@ pub(crate) struct InspectArgs {
     /// The chain is shown even when it is not trusted, together with the reason.
     #[arg(long, value_name = "HOST[:PORT]")]
     remote: Option<RemoteAddress>,
-    /// With `--remote`, trust only the root certificates in this PEM file instead of the system
-    /// trust store
-    #[arg(long, value_name = "FILE", requires = "remote")]
+    /// With `--file` or `--remote`, fetch the certificate's ARI suggested window (RFC 9773) from
+    /// this ACME directory: `letsencrypt`, `letsencrypt-staging`, `pebble` or an https URL
+    ///
+    /// The renewal decision then follows the window. ARI needs no account.
+    #[arg(long, short = 's', value_name = "DIRECTORY", requires = "single")]
+    server: Option<CaDirectory>,
+    /// Trust only the root certificates in this PEM file instead of the system trust store, when
+    /// connecting to the TLS server of `--remote` and the ACME server of `--server`
+    #[arg(long, value_name = "FILE", requires = "network")]
     ca_bundle: Option<PathBuf>,
     #[command(flatten)]
     storage: StorageArgs,
@@ -120,23 +133,13 @@ impl RevokeArgs {
 impl InspectArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
         let now = OffsetDateTime::now_utc();
-        let policy = RenewalPolicy {
-            ari: AriUsage::Ignore,
-            ..RenewalPolicy::default()
-        };
+        let trust = TrustArgs::new(self.ca_bundle.clone());
         if let Some(address) = &self.remote {
-            let trust = TrustArgs::new(self.ca_bundle.clone());
             let chain =
                 remote_certificate::fetch_chain(address, trust.anchors()?.verifier()?).await?;
             let metadata = CertMetadata::from_leaf_der(chain.leaf.as_ref())?;
-            let decision = policy.decide(&metadata, None, now, 0);
-            report::certificate(
-                out,
-                &address.to_string(),
-                &metadata,
-                &report::decision(&decision),
-                now,
-            )?;
+            self.leaf(out, &address.to_string(), &metadata, &trust, now)
+                .await?;
             let count = chain.intermediates.len() + 1;
             writeln!(
                 out,
@@ -160,15 +163,9 @@ impl InspectArgs {
             })?;
             let leaf = first_certificate(&bytes, path)?;
             let metadata = CertMetadata::from_leaf_der(leaf.as_ref())?;
-            let decision = policy.decide(&metadata, None, now, 0);
-            report::certificate(
-                out,
-                &path.display().to_string(),
-                &metadata,
-                &report::decision(&decision),
-                now,
-            )?;
-            return Ok(());
+            return self
+                .leaf(out, &path.display().to_string(), &metadata, &trust, now)
+                .await;
         }
         let store = self.storage.store();
         let names = selected_names(&store, self.name).await?;
@@ -179,6 +176,10 @@ impl InspectArgs {
                 store.root().display()
             )?;
         }
+        let policy = RenewalPolicy {
+            ari: AriUsage::Ignore,
+            ..RenewalPolicy::default()
+        };
         for name in &names {
             let bundle = load_bundle(&store, name).await?;
             let decision = policy.decide(bundle.metadata(), None, now, 0);
@@ -192,6 +193,74 @@ impl InspectArgs {
         }
         Ok(())
     }
+
+    /// Writes the metadata of the certificate of `--file` or `--remote` and when it is renewed,
+    /// following its ARI window when `--server` is given. Failing to fetch the window is reported
+    /// in the output, not as an error, like an untrusted chain; an unusable `--ca-bundle` is an
+    /// error.
+    async fn leaf(
+        &self,
+        out: &mut impl Write,
+        label: &str,
+        metadata: &CertMetadata,
+        trust: &TrustArgs,
+        now: OffsetDateTime,
+    ) -> Result<(), CliError> {
+        let renewal_info = match &self.server {
+            Some(server) => Some(fetch_renewal_info(server, metadata, trust.transport()?).await),
+            None => None,
+        };
+        let policy = RenewalPolicy {
+            ari: AriUsage::Prefer,
+            ..RenewalPolicy::default()
+        };
+        let window = renewal_info
+            .as_ref()
+            .and_then(|fetched| fetched.as_ref().ok());
+        // Without randomness, the decision names the start of the window.
+        let decision = policy.decide(metadata, window, now, 0);
+        report::certificate(out, label, metadata, &report::decision(&decision), now)?;
+        match renewal_info {
+            None => {}
+            Some(Ok(info)) => {
+                let window = info.suggested_window;
+                let validity = if window.end > window.start {
+                    ""
+                } else {
+                    " (invalid: it does not end after it starts)"
+                };
+                writeln!(
+                    out,
+                    "  ARI window     {} to {}{validity}",
+                    report::rfc3339(window.start),
+                    report::rfc3339(window.end)
+                )?;
+                if let Some(url) = &info.explanation_url {
+                    writeln!(out, "  ARI details    {url}")?;
+                }
+            }
+            Some(Err(reason)) => writeln!(out, "  ARI window     unavailable: {reason}")?,
+        }
+        Ok(())
+    }
+}
+
+/// Fetches a certificate's ARI window from the CA; on failure, returns the reason.
+async fn fetch_renewal_info(
+    server: &CaDirectory,
+    metadata: &CertMetadata,
+    transport: ReqwestTransport,
+) -> Result<RenewalInfo, String> {
+    let Some(cert_id) = &metadata.ari_cert_id else {
+        return Err("the certificate has no authority key identifier".to_owned());
+    };
+    let fetched = async {
+        let client = AcmeClient::connect(transport, server.url(), RetryPolicy::default()).await?;
+        Ok::<_, CoreError>(client.fetch_renewal_info(cert_id).await?.renewal_info)
+    };
+    fetched
+        .await
+        .map_err(|error| report::error_chain(&error).trim_end().to_owned())
 }
 
 /// Returns `name`, or every certificate in the store without one.

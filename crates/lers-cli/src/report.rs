@@ -1,5 +1,6 @@
 //! Text formatting for the terminal.
 
+use std::error::Error;
 use std::io::{self, Write};
 
 use lers_core::{PlannedAction, RenewalDecision, RenewalPlan, RenewalReason, RenewalTrigger};
@@ -98,6 +99,18 @@ pub(crate) fn account_status(status: AccountStatus) -> &'static str {
         AccountStatus::Deactivated => "deactivated",
         AccountStatus::Revoked => "revoked",
     }
+}
+
+/// Renders an error and its causes on one line.
+pub(crate) fn error_chain(error: &dyn Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 /// Writes the metadata of one certificate and, as `renewal`, when it is renewed.

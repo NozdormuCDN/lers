@@ -116,6 +116,32 @@ mod tests {
     }
 
     #[test]
+    fn inspect_asks_a_ca_only_about_a_file_or_a_remote_certificate() {
+        let parse_command = |command: &str| parse(&command.split_whitespace().collect::<Vec<_>>());
+        for command in [
+            "cert inspect --file chain.pem --server pebble",
+            "cert inspect --remote example.com -s letsencrypt",
+            "cert inspect --file chain.pem -s pebble --ca-bundle ca.pem",
+            "cert inspect --remote example.com --ca-bundle ca.pem",
+        ] {
+            let cli = parse_command(command);
+            assert!(cli.is_ok(), "{command}: {cli:?}");
+        }
+        for command in [
+            "cert inspect --server pebble",
+            "cert inspect -n example.com --server pebble",
+            "cert inspect --file chain.pem --ca-bundle ca.pem",
+        ] {
+            let error = parse_command(command).err();
+            assert_eq!(
+                error.map(|error| error.kind()),
+                Some(ErrorKind::MissingRequiredArgument),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn renew_accepts_the_challenge_options_and_rejects_contradictions() {
         let cli = parse(&[
             "cert",
