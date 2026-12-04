@@ -10,10 +10,12 @@ registration, orders, DNS-01 / HTTP-01 / TLS-ALPN-01 challenges, finalization, d
 revocation and account deactivation. The `Issuer` engine in `lers-core` drives one order along
 that path: it reuses valid authorizations, validates the rest concurrently, honors `Retry-After`,
 and handles certificate profiles, ARI `replaces` and alternate chains. The Pebble end-to-end
-tests issue and renew certificates through it with DNS-01. In the CLI, `cert issue`, issuing due
-renewals and `account key-rollover` print their plan and then stop with a "not implemented yet"
-error (see the roadmap below). The daemon already loads stored certificates into `CertWatch`
-channels for hot reload, schedules renewal checks and reloads its configuration on SIGHUP.
+tests issue and renew certificates through it and validate all three challenge types: DNS-01
+through Pebble's test DNS server, HTTP-01 and TLS-ALPN-01 against the standalone servers in
+`lers-solver`. In the CLI, `cert issue`, issuing due renewals and `account key-rollover` print
+their plan and then stop with a "not implemented yet" error (see the roadmap below). The daemon
+already loads stored certificates into `CertWatch` channels for hot reload, schedules renewal
+checks and reloads its configuration on SIGHUP.
 
 ## Workspace
 
@@ -83,6 +85,13 @@ docker compose -f docker-compose.pebble.yml cp \
 cargo test -p lers-core --test pebble -- --ignored
 docker compose -f docker-compose.pebble.yml down
 ```
+
+The HTTP-01 and TLS-ALPN-01 tests answer Pebble's validation requests from this machine, on
+ports 5002 and 5001. Pebble reaches the machine at the compose network's gateway, 10.30.50.1,
+which works where Docker runs natively on Linux. With Docker Desktop, set `LERS_PEBBLE_HOST_IP`
+to the address of `host.docker.internal` instead, usually 192.168.65.254. Docker Desktop's
+forwarding occasionally loses one of the connections Pebble opens to the machine; the test then
+fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 
 ## Roadmap
 
