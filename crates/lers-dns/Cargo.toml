@@ -35,6 +35,17 @@ provider-dnspod = [
   "dep:tracing",
   "tokio/time",
 ]
+# Amazon Route 53: the Route 53 API with an AWS access key and Signature Version 4.
+provider-route53 = [
+  "dep:aws-lc-rs",
+  "dep:http",
+  "dep:lers-http",
+  "dep:roxmltree",
+  "dep:time",
+  "dep:tracing",
+  "tokio/sync",
+  "tokio/time",
+]
 
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }
@@ -42,6 +53,7 @@ hickory-resolver.workspace = true
 http = { workspace = true, optional = true }
 lers-http = { workspace = true, optional = true }
 lers-proto.workspace = true
+roxmltree = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
@@ -54,6 +66,7 @@ zeroize.workspace = true
 [dev-dependencies]
 http.workspace = true
 lers-http.workspace = true
+roxmltree.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
@@ -74,6 +87,10 @@ required-features = ["provider-alidns"]
 [[test]]
 name = "dnspod"
 required-features = ["provider-dnspod"]
+
+[[test]]
+name = "route53"
+required-features = ["provider-route53"]
 
 [lints]
 workspace = true

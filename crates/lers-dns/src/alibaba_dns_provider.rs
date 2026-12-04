@@ -15,10 +15,10 @@ use time::OffsetDateTime;
 
 use crate::acs3_signer;
 use crate::cloud_api::{
-    self, Backoff, CallError, CreatedRecords, host_record, query_string, send, txt_matches,
-    zone_candidates,
+    self, Backoff, CallError, host_record, query_string, send, txt_matches, zone_candidates,
 };
 use crate::config_error::ConfigError;
+use crate::created_records::CreatedRecords;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
 use crate::propagation::Propagation;

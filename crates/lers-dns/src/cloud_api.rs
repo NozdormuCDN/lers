@@ -1,7 +1,5 @@
 //! Building blocks shared by the providers that manage records through a cloud DNS API.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use http::{Request, Response};
@@ -239,7 +237,7 @@ pub(crate) fn host_record(fqdn: &Fqdn, zone: &Fqdn) -> Option<String> {
 
 /// Checks that an identifier from an API response or from the configuration can go into a URL
 /// path as it is.
-#[cfg(feature = "provider-cloudflare")]
+#[cfg(any(feature = "provider-cloudflare", feature = "provider-route53"))]
 pub(crate) fn path_segment<'a>(id: &'a str, what: &str) -> Result<&'a str, CallError> {
     if !id.is_empty()
         && id
@@ -257,7 +255,11 @@ pub(crate) fn path_segment<'a>(id: &'a str, what: &str) -> Result<&'a str, CallE
 
 /// Percent-encodes everything but the unreserved characters of RFC 3986, with uppercase hex
 /// digits, as the request signatures of AWS and Alibaba Cloud require.
-#[cfg(any(feature = "provider-cloudflare", feature = "provider-alidns"))]
+#[cfg(any(
+    feature = "provider-cloudflare",
+    feature = "provider-alidns",
+    feature = "provider-route53"
+))]
 pub(crate) fn percent_encode(value: &str) -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(value.len());
@@ -276,7 +278,11 @@ pub(crate) fn percent_encode(value: &str) -> String {
 /// Builds a query string from unencoded pairs: each name and value is percent-encoded, and the
 /// pairs are sorted by name and then by value, which is the canonical order of the signature
 /// schemes as well.
-#[cfg(any(feature = "provider-cloudflare", feature = "provider-alidns"))]
+#[cfg(any(
+    feature = "provider-cloudflare",
+    feature = "provider-alidns",
+    feature = "provider-route53"
+))]
 pub(crate) fn query_string(pairs: &[(&str, &str)]) -> String {
     let mut encoded: Vec<(String, String)> = pairs
         .iter()
@@ -311,42 +317,6 @@ fn shorten(message: &str) -> String {
     shortened
 }
 
-/// Records that a provider created, so that cleanup can delete them by ID.
-///
-/// The list APIs of some providers show a new record only after a delay; DNSPod documents about
-/// 30 seconds. Remembering the ID returned at creation lets cleanup delete a record that its list
-/// does not show yet. Without an entry, for example after a restart, cleanup looks the record up.
-#[derive(Debug)]
-pub(crate) struct CreatedRecords<R> {
-    records: Mutex<HashMap<(Fqdn, Dns01TxtValue), R>>,
-}
-
-impl<R> Default for CreatedRecords<R> {
-    fn default() -> Self {
-        Self {
-            records: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
-impl<R> CreatedRecords<R> {
-    /// Remembers the record that holds `value` at `fqdn`.
-    pub(crate) fn insert(&self, fqdn: &Fqdn, value: &Dns01TxtValue, record: R) {
-        self.records
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((fqdn.clone(), value.clone()), record);
-    }
-
-    /// Forgets and returns the record that holds `value` at `fqdn`.
-    pub(crate) fn take(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Option<R> {
-        self.records
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(fqdn.clone(), value.clone()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,7 +343,11 @@ mod tests {
         assert_eq!(zone_candidates(&fqdn("com")), Vec::<Fqdn>::new());
     }
 
-    #[cfg(any(feature = "provider-cloudflare", feature = "provider-alidns"))]
+    #[cfg(any(
+        feature = "provider-cloudflare",
+        feature = "provider-alidns",
+        feature = "provider-route53"
+    ))]
     #[test]
     fn percent_encoding_keeps_only_unreserved_characters() {
         assert_eq!(
@@ -382,7 +356,11 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "provider-cloudflare", feature = "provider-alidns"))]
+    #[cfg(any(
+        feature = "provider-cloudflare",
+        feature = "provider-alidns",
+        feature = "provider-route53"
+    ))]
     #[test]
     fn query_strings_are_encoded_and_sorted() {
         assert_eq!(
@@ -415,7 +393,7 @@ mod tests {
         assert_eq!(host_record(&fqdn("example.org"), &zone), None);
     }
 
-    #[cfg(feature = "provider-cloudflare")]
+    #[cfg(any(feature = "provider-cloudflare", feature = "provider-route53"))]
     #[test]
     fn path_segments_reject_separators() {
         assert!(path_segment("023e105f4ecef8ad9ca31a8372d0c353", "zone ID").is_ok());

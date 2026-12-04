@@ -19,6 +19,7 @@ doc-valid-idents = [
     "CertID",
     "CertifiedKey",
     "DNSPod",
+    "GovCloud",
     "OpenAPI",
     "Punycode",
     "SecretId",

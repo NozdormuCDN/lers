@@ -85,6 +85,7 @@ cargo clippy -p lers-dns --all-targets --no-default-features --features provider
 cargo clippy -p lers-dns --all-targets --no-default-features --features provider-cloudflare -- -D warnings
 cargo clippy -p lers-dns --all-targets --no-default-features --features provider-alidns -- -D warnings
 cargo clippy -p lers-dns --all-targets --no-default-features --features provider-dnspod -- -D warnings
+cargo clippy -p lers-dns --all-targets --no-default-features --features provider-route53 -- -D warnings
 cargo test --workspace --all-features      # on Linux and macOS
 cargo run --bin lers -- --help
 cargo run --bin lers -- daemon --help

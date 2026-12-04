@@ -19,6 +19,7 @@ lers-dns = { workspace = true, features = [
   "provider-alidns",
   "provider-cloudflare",
   "provider-dnspod",
+  "provider-route53",
 ] }
 lers-proto.workspace = true
 lers-solver.workspace = true

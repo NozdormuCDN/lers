@@ -20,7 +20,8 @@ mod alibaba_dns_provider;
 #[cfg(any(
     feature = "provider-cloudflare",
     feature = "provider-alidns",
-    feature = "provider-dnspod"
+    feature = "provider-dnspod",
+    feature = "provider-route53"
 ))]
 mod cloud_api;
 #[cfg(feature = "provider-cloudflare")]
@@ -28,6 +29,12 @@ mod cloudflare_dns_provider;
 mod concurrency_policy;
 mod config_deserializer;
 mod config_error;
+#[cfg(any(
+    feature = "provider-cloudflare",
+    feature = "provider-alidns",
+    feature = "provider-dnspod"
+))]
+mod created_records;
 mod dns_error;
 mod dns_provider;
 #[cfg(feature = "provider-dnspod")]
@@ -40,8 +47,16 @@ mod memory_dns_provider;
 mod propagation;
 mod provider_config;
 mod provider_registry;
-#[cfg(any(feature = "provider-alidns", feature = "provider-dnspod"))]
+#[cfg(any(
+    feature = "provider-alidns",
+    feature = "provider-dnspod",
+    feature = "provider-route53"
+))]
 mod request_signing;
+#[cfg(feature = "provider-route53")]
+mod route53_dns_provider;
+#[cfg(feature = "provider-route53")]
+mod sigv4_signer;
 #[cfg(feature = "provider-dnspod")]
 mod tc3_signer;
 mod zone_locator;
@@ -64,4 +79,6 @@ pub use memory_dns_provider::{MemoryDnsConfig, MemoryDnsProvider};
 pub use propagation::Propagation;
 pub use provider_config::ProviderConfig;
 pub use provider_registry::{ConfigurableProvider, ProviderInfo, ProviderRegistry};
+#[cfg(feature = "provider-route53")]
+pub use route53_dns_provider::{Route53DnsConfig, Route53DnsProvider};
 pub use zone_locator::ZoneLocator;

@@ -89,6 +89,8 @@ async fn registry_builds_builtin_providers_from_toml() {
         "dnspod",
         "exec",
         "memory",
+        #[cfg(feature = "provider-route53")]
+        "route53",
     ];
     assert_eq!(
         kinds, expected,
@@ -123,10 +125,10 @@ fn registry_rejects_unknown_kind_and_invalid_config() {
     let registry = ProviderRegistry::with_builtin_providers();
 
     let error = registry
-        .build("route53", &ProviderConfig::default())
+        .build("no-such-provider", &ProviderConfig::default())
         .expect_err("an unregistered kind must be rejected");
     assert!(
-        matches!(&error, DnsError::UnknownProvider { kind } if kind == "route53"),
+        matches!(&error, DnsError::UnknownProvider { kind } if kind == "no-such-provider"),
         "{error}"
     );
 
