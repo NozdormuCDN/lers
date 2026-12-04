@@ -9,8 +9,9 @@ rust-version = "1.99.0"
 publish = false
 
 [workspace.dependencies]
-# Internal crates. Dependencies flow proto -> crypto/dns/storage -> solver -> core -> cli and must
-# stay acyclic.
+# Internal crates. Dependencies flow http/proto -> crypto/dns/storage -> solver -> core -> cli and
+# must stay acyclic.
+lers-http = { path = "crates/lers-http" }
 lers-proto = { path = "crates/lers-proto" }
 lers-crypto = { path = "crates/lers-crypto" }
 lers-dns = { path = "crates/lers-dns", default-features = false }
@@ -37,6 +38,8 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json"] }
+# XML of the Route 53 API. DTDs are rejected by default; no position tracking is needed.
+roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
 # No default features: the crypto provider comes from the workspace's aws-lc-rs rustls.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
 url = { version = "2.5.9", features = ["serde"] }

@@ -2,6 +2,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::marker::PhantomData;
 
 use lers_crypto::Csr;
+use lers_http::{HttpTransport, ReqwestTransport};
 use lers_proto::{
     Authorization, AuthorizationStatus, Challenge, ChallengeType, FinalizeOrder, Order,
     OrderStatus, ProtoError, SubjectId,
@@ -13,10 +14,8 @@ use url::Url;
 use crate::acme_client::AcmeClient;
 use crate::client_state::AccountBound;
 use crate::core_error::CoreError;
-use crate::http_transport::HttpTransport;
 use crate::link_header;
 use crate::order_state::{OrderState, Pending, Processing, Ready, Valid};
-use crate::reqwest_transport::ReqwestTransport;
 use crate::retry_after::RetryAfter;
 use crate::transport_pipeline::PEM_CERTIFICATE_CHAIN;
 

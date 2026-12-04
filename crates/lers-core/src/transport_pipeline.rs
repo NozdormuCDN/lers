@@ -4,13 +4,13 @@ use std::time::Duration;
 use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, LOCATION, RETRY_AFTER};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use lers_crypto::AcmeSigner;
+use lers_http::{HttpError, HttpTransport};
 use lers_proto::{AcmeErrorCode, Directory, FlattenedJws, ProblemDetails, ReplayNonce, base64url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::core_error::CoreError;
-use crate::http_transport::HttpTransport;
 use crate::nonce_pool::NoncePool;
 use crate::retry_after::RetryAfter;
 use crate::retry_policy::RetryPolicy;
@@ -387,7 +387,7 @@ fn build_request(
     }
     builder
         .body(body)
-        .map_err(|error| CoreError::Transport(Box::new(error)))
+        .map_err(|error| CoreError::Http(HttpError::Transport(Box::new(error))))
 }
 
 /// Classifies an HTTP response as a success, RFC 7807 problem details or another error.

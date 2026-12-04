@@ -9,10 +9,11 @@ use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::CertificateDer;
 use rustls_platform_verifier::Verifier;
 
-use crate::core_error::CoreError;
+use crate::http_error::HttpError;
 use crate::http_transport::HttpTransport;
 
-/// Upper bound on ACME response bodies; certificate chains are usually only a few KB.
+/// Upper bound on response bodies. Certificate chains and DNS API responses are usually a few
+/// KB.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Trust anchors for server certificates.
@@ -30,14 +31,14 @@ pub enum TrustAnchors {
 
 impl TrustAnchors {
     /// Builds the rustls verifier that checks server certificates against these anchors, on the
-    /// aws-lc-rs provider. [`ReqwestTransport`] verifies the CA's certificate with the same
+    /// aws-lc-rs provider. [`ReqwestTransport`] verifies server certificates with the same
     /// verifier.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Tls`] if the platform verifier cannot be set up or a root certificate
+    /// Returns [`HttpError::Tls`] if the platform verifier cannot be set up or a root certificate
     /// is invalid.
-    pub fn verifier(&self) -> Result<Arc<dyn ServerCertVerifier>, CoreError> {
+    pub fn verifier(&self) -> Result<Arc<dyn ServerCertVerifier>, HttpError> {
         server_cert_verifier(self, &Arc::new(aws_lc_rs::default_provider()))
     }
 }
@@ -64,6 +65,9 @@ impl Default for TransportOptions {
 }
 
 /// Default transport built on reqwest + rustls, explicitly bound to the aws-lc-rs provider.
+///
+/// It connects directly: reqwest's automatic use of proxy settings from environment variables
+/// such as `HTTPS_PROXY` is turned off, because lers reads no environment variables.
 #[derive(Clone, Debug)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
@@ -74,9 +78,9 @@ impl ReqwestTransport {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Tls`] if the trust anchors cannot be loaded or rustls rejects the
-    /// configuration, and [`CoreError::Transport`] if building the reqwest client fails.
-    pub fn new(options: &TransportOptions) -> Result<Self, CoreError> {
+    /// Returns [`HttpError::Tls`] if the trust anchors cannot be loaded or rustls rejects the
+    /// configuration, and [`HttpError::Transport`] if building the reqwest client fails.
+    pub fn new(options: &TransportOptions) -> Result<Self, HttpError> {
         let provider = Arc::new(aws_lc_rs::default_provider());
         let verifier = server_cert_verifier(&options.trust_anchors, &provider)?;
         let mut tls = ClientConfig::builder_with_provider(provider)
@@ -86,6 +90,7 @@ impl ReqwestTransport {
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let client = reqwest::Client::builder()
+            .no_proxy()
             .tls_backend_preconfigured(tls)
             .user_agent(options.user_agent.as_str())
             .timeout(options.timeout)
@@ -96,7 +101,7 @@ impl ReqwestTransport {
 }
 
 impl HttpTransport for ReqwestTransport {
-    async fn send(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, CoreError> {
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, HttpError> {
         let request = reqwest::Request::try_from(request).map_err(transport_error)?;
         let mut response = self
             .client
@@ -106,7 +111,7 @@ impl HttpTransport for ReqwestTransport {
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(CoreError::ResponseTooLarge {
+                return Err(HttpError::ResponseTooLarge {
                     limit: MAX_RESPONSE_BYTES,
                 });
             }
@@ -122,7 +127,7 @@ impl HttpTransport for ReqwestTransport {
 fn server_cert_verifier(
     anchors: &TrustAnchors,
     provider: &Arc<CryptoProvider>,
-) -> Result<Arc<dyn ServerCertVerifier>, CoreError> {
+) -> Result<Arc<dyn ServerCertVerifier>, HttpError> {
     Ok(match anchors {
         TrustAnchors::Platform => Arc::new(Verifier::new(Arc::clone(provider))?),
         TrustAnchors::PlatformWith(roots) => Arc::new(Verifier::new_with_extra_roots(
@@ -136,11 +141,11 @@ fn server_cert_verifier(
             }
             WebPkiServerVerifier::builder_with_provider(Arc::new(store), Arc::clone(provider))
                 .build()
-                .map_err(|error| CoreError::Tls(rustls::Error::General(error.to_string())))?
+                .map_err(|error| HttpError::Tls(rustls::Error::General(error.to_string())))?
         }
     })
 }
 
-fn transport_error(error: impl std::error::Error + Send + Sync + 'static) -> CoreError {
-    CoreError::Transport(Box::new(error))
+fn transport_error(error: impl std::error::Error + Send + Sync + 'static) -> HttpError {
+    HttpError::Transport(Box::new(error))
 }

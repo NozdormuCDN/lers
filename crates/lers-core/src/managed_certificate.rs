@@ -1,12 +1,11 @@
 use std::fmt::{self, Debug, Formatter};
 
+use lers_http::{HttpTransport, ReqwestTransport};
 use lers_storage::CertName;
 
 use crate::cert_watch::{CertSubscriber, CertWatch};
 use crate::certificate_spec::CertificateSpec;
-use crate::http_transport::HttpTransport;
 use crate::issuer::Issuer;
-use crate::reqwest_transport::ReqwestTransport;
 
 /// A certificate that a [`Renewer`](crate::Renewer) keeps valid.
 ///

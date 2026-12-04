@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use lers_http::HttpError;
 use time::OffsetDateTime;
 
 use crate::core_error::CoreError;
@@ -86,7 +87,7 @@ fn is_temporary(error: &CoreError) -> bool {
         CoreError::Acme { status, .. } | CoreError::UnexpectedResponse { status, .. } => {
             *status >= 500
         }
-        CoreError::Transport(_) => true,
+        CoreError::Http(HttpError::Transport(_)) => true,
         _ => false,
     }
 }
@@ -136,7 +137,7 @@ mod tests {
     #[test]
     fn temporary_renewal_info_errors_back_off_before_waiting_six_hours() {
         let now = OffsetDateTime::UNIX_EPOCH;
-        let timeout = CoreError::Transport("timed out".into());
+        let timeout = CoreError::Http(HttpError::Transport("timed out".into()));
         let delays: Vec<Duration> = (1..=5)
             .map(|failures| renewal_info_retry(&timeout, failures, now))
             .collect();

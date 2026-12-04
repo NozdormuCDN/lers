@@ -80,9 +80,20 @@ fn sh_config(script: &str, timeout_secs: NonZeroU64) -> ExecDnsConfig {
 async fn registry_builds_builtin_providers_from_toml() {
     let registry = ProviderRegistry::with_builtin_providers();
     let kinds: Vec<&str> = registry.providers().map(|info| info.kind).collect();
+    let expected = [
+        #[cfg(feature = "provider-alidns")]
+        "alidns",
+        #[cfg(feature = "provider-cloudflare")]
+        "cloudflare",
+        #[cfg(feature = "provider-dnspod")]
+        "dnspod",
+        "exec",
+        "memory",
+        #[cfg(feature = "provider-route53")]
+        "route53",
+    ];
     assert_eq!(
-        kinds,
-        ["exec", "memory"],
+        kinds, expected,
         "built-in providers are listed in name order"
     );
 
@@ -114,10 +125,10 @@ fn registry_rejects_unknown_kind_and_invalid_config() {
     let registry = ProviderRegistry::with_builtin_providers();
 
     let error = registry
-        .build("route53", &ProviderConfig::default())
+        .build("no-such-provider", &ProviderConfig::default())
         .expect_err("an unregistered kind must be rejected");
     assert!(
-        matches!(&error, DnsError::UnknownProvider { kind } if kind == "route53"),
+        matches!(&error, DnsError::UnknownProvider { kind } if kind == "no-such-provider"),
         "{error}"
     );
 

@@ -12,25 +12,85 @@ default = ["provider-memory", "provider-exec"]
 provider-memory = ["tokio/sync"]
 # External script provider: runs an external program with a controlled environment and timeout.
 provider-exec = ["tokio/process", "tokio/time"]
+# Cloudflare: API v4 with an API token.
+provider-cloudflare = ["dep:http", "dep:lers-http", "dep:serde_json", "dep:tracing", "tokio/time"]
+# Alibaba Cloud DNS (Alidns): OpenAPI with an AccessKey and the ACS3-HMAC-SHA256 signature.
+provider-alidns = [
+  "dep:aws-lc-rs",
+  "dep:http",
+  "dep:lers-http",
+  "dep:serde_json",
+  "dep:time",
+  "dep:tracing",
+  "tokio/time",
+]
+
+# DNSPod (Tencent Cloud): API 3.0 with a SecretId and SecretKey and the TC3-HMAC-SHA256 signature.
+provider-dnspod = [
+  "dep:aws-lc-rs",
+  "dep:http",
+  "dep:lers-http",
+  "dep:serde_json",
+  "dep:time",
+  "dep:tracing",
+  "tokio/time",
+]
+# Amazon Route 53: the Route 53 API with an AWS access key and Signature Version 4.
+provider-route53 = [
+  "dep:aws-lc-rs",
+  "dep:http",
+  "dep:lers-http",
+  "dep:roxmltree",
+  "dep:time",
+  "dep:tracing",
+  "tokio/sync",
+  "tokio/time",
+]
 
 [dependencies]
+aws-lc-rs = { workspace = true, optional = true }
 hickory-resolver.workspace = true
+http = { workspace = true, optional = true }
+lers-http = { workspace = true, optional = true }
 lers-proto.workspace = true
+roxmltree = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
+time = { workspace = true, optional = true }
 tokio.workspace = true
+tracing = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+http.workspace = true
+lers-http.workspace = true
+roxmltree.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 toml.workspace = true
 
 [[test]]
 name = "contracts"
 required-features = ["provider-memory", "provider-exec"]
+
+[[test]]
+name = "cloudflare"
+required-features = ["provider-cloudflare"]
+
+[[test]]
+name = "alidns"
+required-features = ["provider-alidns"]
+
+[[test]]
+name = "dnspod"
+required-features = ["provider-dnspod"]
+
+[[test]]
+name = "route53"
+required-features = ["provider-route53"]
 
 [lints]
 workspace = true

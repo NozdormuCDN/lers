@@ -1,0 +1,21 @@
+[package]
+name = "lers-http"
+description = "HTTP transport shared by the lers ACME client and DNS providers: a buffered request/response trait and its reqwest + rustls (aws-lc-rs) implementation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+http.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+
+[lints]
+workspace = true

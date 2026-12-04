@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use lers_crypto::Csr;
+use lers_http::{HttpTransport, ReqwestTransport};
 use lers_proto::{
     AcmeErrorCode, Authorization, AuthorizationStatus, Challenge, ChallengeStatus, NewOrder,
     SubjectId,
@@ -16,7 +17,6 @@ use url::Url;
 use crate::acme_client::AcmeClient;
 use crate::client_state::AccountBound;
 use crate::core_error::CoreError;
-use crate::http_transport::HttpTransport;
 use crate::issue_error::IssueError;
 use crate::issue_event::{IssueEvent, ReplacesOmitted};
 use crate::issue_options::{IssueOptions, UnlistedProfile};
@@ -24,7 +24,6 @@ use crate::issue_request::{IssueParts, IssueRequest};
 use crate::issued_certificate::{self, IssuedCertificate};
 use crate::order_flow::{self, OrderFlow, PendingProgress, ProcessingProgress};
 use crate::order_state::{Pending, Ready, Valid};
-use crate::reqwest_transport::ReqwestTransport;
 use crate::retry_after::RetryAfter;
 use crate::solver_set::SolverSet;
 

@@ -12,7 +12,7 @@ use std::time::Duration;
 use http::header::{CONTENT_TYPE, HeaderName, LINK, LOCATION, RETRY_AFTER};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use lers_core::{
-    AcmeClient, BoxError, CoreError, HttpTransport, IssueError, IssueEvent, IssueOptions,
+    AcmeClient, BoxError, HttpError, HttpTransport, IssueError, IssueEvent, IssueOptions,
     IssueRequest, Issuer, NewAccountOptions, RetryPolicy, SolverSet, UnlistedProfile,
 };
 use lers_crypto::{AcmeSigner, KeyAlgorithm};
@@ -450,7 +450,7 @@ impl HttpTransport for MockCa {
     fn send(
         &self,
         request: Request<Vec<u8>>,
-    ) -> impl Future<Output = Result<Response<Vec<u8>>, CoreError>> + Send {
+    ) -> impl Future<Output = Result<Response<Vec<u8>>, HttpError>> + Send {
         future::ready(Ok(self.answer(&request)))
     }
 }

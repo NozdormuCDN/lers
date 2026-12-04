@@ -1,6 +1,7 @@
 use std::error::Error;
 
 use lers_crypto::CryptoError;
+use lers_http::HttpError;
 use lers_proto::{OrderStatus, ProblemDetails, ProtoError};
 use lers_solver::SolverError;
 use lers_storage::StorageError;
@@ -8,7 +9,7 @@ use thiserror::Error;
 
 use crate::retry_after::RetryAfter;
 
-/// Type-erased transport error.
+/// Type-erased error, such as the error returned by a deploy hook.
 pub type BoxError = Box<dyn Error + Send + Sync + 'static>;
 
 /// Error returned by the ACME client.
@@ -68,15 +69,9 @@ pub enum CoreError {
     /// The request body cannot be serialized.
     #[error("failed to serialize request body")]
     Encode(#[source] serde_json::Error),
-    /// The response body exceeds the size limit.
-    #[error("response body exceeds the {limit}-byte limit")]
-    ResponseTooLarge {
-        /// Limit in bytes.
-        limit: usize,
-    },
-    /// The HTTP transport failed.
-    #[error("HTTP transport failed")]
-    Transport(#[source] BoxError),
+    /// The HTTP transport failed, or its TLS configuration is invalid.
+    #[error(transparent)]
+    Http(#[from] HttpError),
     /// The CA requires External Account Binding, but no credentials were provided.
     #[error("CA requires External Account Binding (EAB), but no EAB credentials were provided")]
     ExternalAccountRequired,
@@ -120,9 +115,6 @@ pub enum CoreError {
     /// A storage operation failed.
     #[error(transparent)]
     Storage(#[from] StorageError),
-    /// TLS configuration failed.
-    #[error(transparent)]
-    Tls(#[from] rustls::Error),
 }
 
 impl CoreError {

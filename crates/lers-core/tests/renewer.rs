@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use http::header::{CONTENT_TYPE, HeaderName, LOCATION, RETRY_AFTER};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use lers_core::{
-    AcmeClient, AriUsage, BoxError, CertificateSpec, CheckOutcome, CoreError, HttpTransport,
+    AcmeClient, AriUsage, BoxError, CertificateSpec, CheckOutcome, HttpError, HttpTransport,
     IssueEvent, Issuer, ManagedCertificate, NewAccountOptions, PlannedAction, RenewError,
     RenewalEvent, RenewalPolicy, RenewalReason, Renewer, RetryPolicy, SolverSet,
 };
@@ -338,7 +338,7 @@ impl HttpTransport for MockCa {
     fn send(
         &self,
         request: Request<Vec<u8>>,
-    ) -> impl Future<Output = Result<Response<Vec<u8>>, CoreError>> + Send {
+    ) -> impl Future<Output = Result<Response<Vec<u8>>, HttpError>> + Send {
         future::ready(Ok(self.answer(&request)))
     }
 }
