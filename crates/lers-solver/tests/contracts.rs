@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use lers_dns::{DnsError, DnsProvider, DynDnsProvider, MemoryDnsProvider};
 use lers_proto::{
-    ACME_TLS_ALPN_PROTOCOL, ChallengeToken, Dns01TxtValue, DnsName, Fqdn, JwkThumbprint, SubjectId,
+    ACME_TLS_ALPN_PROTOCOL, ChallengeToken, ChallengeType, Dns01TxtValue, DnsName, Fqdn,
+    JwkThumbprint, SubjectId,
 };
 use lers_solver::{
     AcmeResolvesServerCert, ChallengeContext, ChallengeSolver, CleanupReaper, ConcurrencyLimiter,
-    ConcurrencyPolicy, Dns01Solver, Http01Responder, Http01Solver, ReaperOptions, SolverError,
-    TlsAlpn01Solver, alpn_server_config, with_challenge,
+    ConcurrencyPolicy, Dns01Solver, DynChallengeSolver, Http01Responder, Http01Solver,
+    ReaperOptions, SolverError, TlsAlpn01Solver, alpn_server_config, with_challenge,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{self, CryptoProvider};
@@ -141,6 +142,30 @@ async fn completed_scope_releases_before_returning() {
     assert!(
         memory.is_empty().await,
         "cleanup must finish before release returns, without a flush"
+    );
+}
+
+#[tokio::test]
+async fn erased_solvers_delegate_and_keep_cleanup_on_drop() {
+    let memory = MemoryDnsProvider::new();
+    let reaper = CleanupReaper::spawn(ReaperOptions::default());
+    let dns = DynChallengeSolver::new(memory_solver(&memory, &reaper));
+    let http = DynChallengeSolver::new(Http01Solver::new(&Http01Responder::new(), reaper.clone()));
+    assert_eq!(dns.challenge_type(), ChallengeType::Dns01);
+    assert_eq!(http.challenge_type(), ChallengeType::Http01);
+    assert!(format!("{dns:?}").contains("Dns01Solver"), "{dns:?}");
+
+    let challenge = challenge_for("www.example.com");
+    let lease = dns.present(&challenge).await.expect("setup must succeed");
+    assert_eq!(
+        memory.txt_values(&record_for("www.example.com")).await,
+        [challenge.dns01_txt_value()]
+    );
+    drop(lease);
+    reaper.flush().await;
+    assert!(
+        memory.is_empty().await,
+        "dropping a lease from an erased solver must still hand cleanup to the reaper"
     );
 }
 

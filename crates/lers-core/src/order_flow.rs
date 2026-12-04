@@ -3,18 +3,25 @@ use std::marker::PhantomData;
 
 use lers_crypto::Csr;
 use lers_proto::{
-    Authorization, Challenge, ChallengeType, FinalizeOrder, Order, OrderStatus, SubjectId,
+    Authorization, AuthorizationStatus, Challenge, ChallengeType, FinalizeOrder, Order,
+    OrderStatus, ProtoError, SubjectId,
 };
 use lers_solver::ChallengeContext;
+use serde::Serialize;
 use url::Url;
 
 use crate::acme_client::AcmeClient;
 use crate::client_state::AccountBound;
 use crate::core_error::CoreError;
 use crate::http_transport::HttpTransport;
+use crate::link_header;
 use crate::order_state::{OrderState, Pending, Processing, Ready, Valid};
 use crate::reqwest_transport::ReqwestTransport;
+use crate::retry_after::RetryAfter;
 use crate::transport_pipeline::PEM_CERTIFICATE_CHAIN;
+
+/// Link relation of an alternate certificate chain (RFC 8555 §7.4.2).
+const ALTERNATE: &str = "alternate";
 
 /// Typestate order: `Pending` → `Ready` → `Processing` → `Valid`.
 ///
@@ -30,6 +37,7 @@ pub struct OrderFlow<S: OrderState, T: HttpTransport = ReqwestTransport> {
     client: AcmeClient<AccountBound, T>,
     url: Url,
     order: Order,
+    retry_after: Option<RetryAfter>,
     state: PhantomData<fn() -> S>,
 }
 
@@ -51,12 +59,22 @@ pub enum ProcessingProgress<T: HttpTransport = ReqwestTransport> {
     Valid(OrderFlow<Valid, T>),
 }
 
+/// A downloaded certificate chain and the alternate chains the CA links to.
+#[derive(Debug)]
+pub(crate) struct CertificateChain {
+    /// PEM certificate chain, leaf first.
+    pub(crate) pem: String,
+    /// URLs of alternate chains for the same certificate (RFC 8555 §7.4.2).
+    pub(crate) alternates: Vec<Url>,
+}
+
 impl<S: OrderState, T: HttpTransport> OrderFlow<S, T> {
     pub(crate) fn new(client: AcmeClient<AccountBound, T>, url: Url, order: Order) -> Self {
         Self {
             client,
             url,
             order,
+            retry_after: None,
             state: PhantomData,
         }
     }
@@ -73,24 +91,46 @@ impl<S: OrderState, T: HttpTransport> OrderFlow<S, T> {
         &self.order
     }
 
-    fn transition<N: OrderState>(self, order: Order) -> OrderFlow<N, T> {
-        OrderFlow::new(self.client, self.url, order)
+    /// Returns the `Retry-After` value the CA sent with the most recent order object, if any.
+    ///
+    /// RFC 8555 §7.4 asks clients to wait at least this long before polling the order again.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<RetryAfter> {
+        self.retry_after
     }
 
-    async fn fetch(&self) -> Result<Order, CoreError> {
-        self.client
-            .post_as_get(&self.url, None)
-            .await?
-            .json("order object")
+    fn transition<N: OrderState>(
+        self,
+        order: Order,
+        retry_after: Option<RetryAfter>,
+    ) -> OrderFlow<N, T> {
+        OrderFlow {
+            client: self.client,
+            url: self.url,
+            order,
+            retry_after,
+            state: PhantomData,
+        }
+    }
+
+    async fn fetch(&self) -> Result<(Order, Option<RetryAfter>), CoreError> {
+        let response = self.client.post_as_get(&self.url, None).await?;
+        Ok((response.json("order object")?, response.retry_after()))
     }
 
     /// Maps the order status returned by the CA to `Processing` or `Valid`.
-    fn converge_processing(self, order: Order) -> Result<ProcessingProgress<T>, CoreError> {
+    fn converge_processing(
+        self,
+        order: Order,
+        retry_after: Option<RetryAfter>,
+    ) -> Result<ProcessingProgress<T>, CoreError> {
         match order.status {
-            OrderStatus::Processing => Ok(ProcessingProgress::Processing(self.transition(order))),
-            OrderStatus::Valid if order.certificate.is_some() => {
-                Ok(ProcessingProgress::Valid(self.transition(order)))
-            }
+            OrderStatus::Processing => Ok(ProcessingProgress::Processing(
+                self.transition(order, retry_after),
+            )),
+            OrderStatus::Valid if order.certificate.is_some() => Ok(ProcessingProgress::Valid(
+                self.transition(order, retry_after),
+            )),
             OrderStatus::Valid => Err(CoreError::MissingField {
                 field: "certificate",
             }),
@@ -111,14 +151,36 @@ impl<T: HttpTransport> OrderFlow<Pending, T> {
     pub async fn authorizations(&self) -> Result<Vec<Authorization>, CoreError> {
         let mut authorizations = Vec::with_capacity(self.order.authorizations.len());
         for url in &self.order.authorizations {
-            authorizations.push(
-                self.client
-                    .post_as_get(url, None)
-                    .await?
-                    .json("authorization object")?,
-            );
+            let (authorization, _) = self.fetch_authorization(url).await?;
+            authorizations.push(authorization);
         }
         Ok(authorizations)
+    }
+
+    /// Fetches one authorization together with the CA's `Retry-After` value, if any.
+    pub(crate) async fn fetch_authorization(
+        &self,
+        url: &Url,
+    ) -> Result<(Authorization, Option<RetryAfter>), CoreError> {
+        let response = self.client.post_as_get(url, None).await?;
+        Ok((
+            response.json("authorization object")?,
+            response.retry_after(),
+        ))
+    }
+
+    /// Deactivates an authorization the client no longer intends to complete (RFC 8555 §7.5.2).
+    pub(crate) async fn deactivate_authorization(
+        &self,
+        url: &Url,
+    ) -> Result<Authorization, CoreError> {
+        let payload = AuthorizationUpdate {
+            status: AuthorizationStatus::Deactivated,
+        };
+        self.client
+            .post_json(url, &payload)
+            .await?
+            .json("authorization object")
     }
 
     /// Returns the challenge URL and a solver context for the challenge of the given type.
@@ -135,17 +197,35 @@ impl<T: HttpTransport> OrderFlow<Pending, T> {
         authorization: &Authorization,
         kind: &ChallengeType,
     ) -> Result<(Url, ChallengeContext), CoreError> {
-        let unavailable = || CoreError::ChallengeUnavailable {
-            kind: kind.as_str().to_owned(),
-        };
-        let challenge = authorization.challenge(kind).ok_or_else(unavailable)?;
-        let token = challenge.token.clone().ok_or_else(unavailable)?;
-        let subject = match authorization.identifier.as_dns() {
-            Some(name) if authorization.wildcard => SubjectId::try_new(&format!("*.{name}"))?,
-            _ => authorization.identifier.clone(),
-        };
-        let context = ChallengeContext::new(subject, token, self.client.signer().thumbprint());
-        Ok((challenge.url.clone(), context))
+        let challenge =
+            authorization
+                .challenge(kind)
+                .ok_or_else(|| CoreError::ChallengeUnavailable {
+                    kind: kind.as_str().to_owned(),
+                })?;
+        Ok((
+            challenge.url.clone(),
+            self.solver_context(authorization, challenge)?,
+        ))
+    }
+
+    /// Builds the solver context for one challenge of `authorization`.
+    pub(crate) fn solver_context(
+        &self,
+        authorization: &Authorization,
+        challenge: &Challenge,
+    ) -> Result<ChallengeContext, CoreError> {
+        let token = challenge
+            .token
+            .clone()
+            .ok_or_else(|| CoreError::ChallengeUnavailable {
+                kind: challenge.kind.as_str().to_owned(),
+            })?;
+        Ok(ChallengeContext::new(
+            requested_subject(authorization)?,
+            token,
+            self.client.signer().thumbprint(),
+        ))
     }
 
     /// Tells the CA to start validating the challenge (RFC 8555 §7.5.1).
@@ -166,10 +246,12 @@ impl<T: HttpTransport> OrderFlow<Pending, T> {
     ///
     /// Returns [`CoreError::OrderInvalid`] if the order has become invalid.
     pub async fn refresh(self) -> Result<PendingProgress<T>, CoreError> {
-        let order = self.fetch().await?;
+        let (order, retry_after) = self.fetch().await?;
         match order.status {
-            OrderStatus::Pending => Ok(PendingProgress::Pending(self.transition(order))),
-            OrderStatus::Ready => Ok(PendingProgress::Ready(self.transition(order))),
+            OrderStatus::Pending => Ok(PendingProgress::Pending(
+                self.transition(order, retry_after),
+            )),
+            OrderStatus::Ready => Ok(PendingProgress::Ready(self.transition(order, retry_after))),
             OrderStatus::Invalid => Err(CoreError::OrderInvalid {
                 problem: order.error.map(Box::new),
             }),
@@ -186,12 +268,13 @@ impl<T: HttpTransport> OrderFlow<Ready, T> {
     /// Returns [`CoreError`] if the CA rejects the CSR or the order becomes invalid.
     pub async fn finalize(self, csr: &Csr) -> Result<ProcessingProgress<T>, CoreError> {
         let csr = csr.to_base64url();
-        let order = self
+        let response = self
             .client
             .post_json(&self.order.finalize, &FinalizeOrder { csr: &csr })
-            .await?
-            .json("order object")?;
-        self.converge_processing(order)
+            .await?;
+        let retry_after = response.retry_after();
+        let order = response.json("order object")?;
+        self.converge_processing(order, retry_after)
     }
 }
 
@@ -202,8 +285,8 @@ impl<T: HttpTransport> OrderFlow<Processing, T> {
     ///
     /// Returns [`CoreError::OrderInvalid`] if the order has become invalid.
     pub async fn refresh(self) -> Result<ProcessingProgress<T>, CoreError> {
-        let order = self.fetch().await?;
-        self.converge_processing(order)
+        let (order, retry_after) = self.fetch().await?;
+        self.converge_processing(order, retry_after)
     }
 }
 
@@ -225,10 +308,21 @@ impl<T: HttpTransport> OrderFlow<Valid, T> {
                 field: "certificate",
             });
         };
-        self.client
+        Ok(self.download_chain(url).await?.pem)
+    }
+
+    /// Downloads the PEM certificate chain at `url` together with the URLs of the alternate chains
+    /// the CA links to with `Link: <…>;rel="alternate"` (RFC 8555 §7.4.2).
+    pub(crate) async fn download_chain(&self, url: &Url) -> Result<CertificateChain, CoreError> {
+        let response = self
+            .client
             .post_as_get(url, Some(PEM_CERTIFICATE_CHAIN))
-            .await?
-            .into_pem_chain()
+            .await?;
+        let alternates = link_header::targets(response.headers(), ALTERNATE, url);
+        Ok(CertificateChain {
+            pem: response.into_pem_chain()?,
+            alternates,
+        })
     }
 }
 
@@ -238,6 +332,22 @@ impl<S: OrderState, T: HttpTransport> Debug for OrderFlow<S, T> {
             .field("state", &S::STATUS)
             .field("url", &self.url.as_str())
             .field("status", &self.order.status)
+            .field("retry_after", &self.retry_after)
             .finish_non_exhaustive()
     }
+}
+
+/// Returns the identifier as it was requested: wildcard authorizations carry the base domain and
+/// `wildcard: true` (RFC 8555 §7.1.4), so the `*.` prefix is restored.
+pub(crate) fn requested_subject(authorization: &Authorization) -> Result<SubjectId, ProtoError> {
+    match authorization.identifier.as_dns() {
+        Some(name) if authorization.wildcard => SubjectId::try_new(&format!("*.{name}")),
+        _ => Ok(authorization.identifier.clone()),
+    }
+}
+
+/// Authorization deactivation request (RFC 8555 §7.5.2).
+#[derive(Serialize)]
+struct AuthorizationUpdate {
+    status: AuthorizationStatus,
 }
