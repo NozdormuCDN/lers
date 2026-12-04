@@ -22,7 +22,7 @@ channels for hot reload, schedules renewal checks and reloads its configuration 
 | `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI) |
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates |
 | `lers-dns` | `DnsProvider` trait, provider registry, built-in `memory` and `exec` providers, propagation checks |
-| `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation |
+| `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
 | `lers-storage` | `AccountStore` / `CertStore` traits, `MemoryStore` and the atomic `FsStore` |
 | `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, `CertWatch` hot reload |
 | `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands |
