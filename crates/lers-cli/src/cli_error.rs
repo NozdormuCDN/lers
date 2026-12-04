@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lers_core::{CoreError, IssueError, RenewError};
+use lers_core::{CoreError, HttpError, IssueError, RenewError};
 use lers_crypto::CryptoError;
 use lers_dns::DnsError;
 use lers_proto::{ChallengeType, ProtoError};
@@ -357,10 +357,15 @@ pub(crate) enum CliError {
     #[diagnostic(code(lers::io::output))]
     Output(#[from] io::Error),
 
-    /// ACME protocol or transport error.
+    /// ACME protocol error, or an HTTP transport error during an ACME request.
     #[error(transparent)]
     #[diagnostic(code(lers::acme))]
     Core(#[from] CoreError),
+
+    /// Setting up the HTTP transport or a TLS client failed.
+    #[error(transparent)]
+    #[diagnostic(code(lers::http))]
+    Http(#[from] HttpError),
 
     /// Storage error.
     #[error(transparent)]

@@ -9,8 +9,9 @@ rust-version = "1.99.0"
 publish = false
 
 [workspace.dependencies]
-# Internal crates. Dependencies flow proto -> crypto/dns/storage -> solver -> core -> cli and must
-# stay acyclic.
+# Internal crates. Dependencies flow http/proto -> crypto/dns/storage -> solver -> core -> cli and
+# must stay acyclic.
+lers-http = { path = "crates/lers-http" }
 lers-proto = { path = "crates/lers-proto" }
 lers-crypto = { path = "crates/lers-crypto" }
 lers-dns = { path = "crates/lers-dns", default-features = false }

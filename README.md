@@ -32,6 +32,7 @@ deploy hooks.
 | Crate | Purpose |
 |---|---|
 | `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI) |
+| `lers-http` | `HttpTransport` trait and the default `ReqwestTransport` (reqwest + rustls on aws-lc-rs), shared by the ACME client and the DNS providers |
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates |
 | `lers-dns` | `DnsProvider` trait, provider registry, built-in `memory` and `exec` providers, propagation checks |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
@@ -54,7 +55,8 @@ renames and Unix signals.
   its value. Credentials can stay in separate files (`<key>_file`); `ProviderRegistry` never reads
   them, so only a caller that trusts the configuration resolves them.
 - Library crates never read environment variables; all configuration is passed in explicitly.
-  Clippy's `disallowed-methods` enforces this.
+  Clippy's `disallowed-methods` enforces this, and `ReqwestTransport` turns off reqwest's
+  automatic use of proxy settings such as `HTTPS_PROXY`.
 - `unsafe_code` is forbidden workspace-wide. `FsStore` creates private key files with mode
   `0o600` from the start, so there is no window in which they are readable by others.
 - Library crates use `thiserror`; only the CLI uses `miette`.

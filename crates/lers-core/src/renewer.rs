@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::time::Duration;
 
+use lers_http::HttpTransport;
 use lers_proto::AriCertId;
 use lers_storage::{
     CertMetadata, CertName, CertStore, CertificateBundle, RenewalFailure, RenewalState,
@@ -12,7 +13,6 @@ use crate::acme_client::AcmeClient;
 use crate::certificate_spec::CertificateSpec;
 use crate::client_state::AccountBound;
 use crate::core_error::BoxError;
-use crate::http_transport::HttpTransport;
 use crate::issue_event::IssueEvent;
 use crate::managed_certificate::ManagedCertificate;
 use crate::renew_error::RenewError;

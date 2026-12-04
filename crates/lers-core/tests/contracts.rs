@@ -13,9 +13,9 @@ use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, RETR
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use lers_core::{
     AccountBound, AcmeClient, AriUsage, BoxError, CertWatch, CoreError, ExternalAccountKey,
-    HttpTransport, JwsIdentity, NewAccountOptions, NoncePool, PendingProgress, ProcessingProgress,
-    RenewalDecision, RenewalPolicy, RenewalReason, RetryAfter, RetryEvent, RetryPolicy,
-    RetryVerdict, SignedRequest, TermsOfService, Unregistered,
+    HttpError, HttpTransport, JwsIdentity, NewAccountOptions, NoncePool, PendingProgress,
+    ProcessingProgress, RenewalDecision, RenewalPolicy, RenewalReason, RetryAfter, RetryEvent,
+    RetryPolicy, RetryVerdict, SignedRequest, TermsOfService, Unregistered,
 };
 use lers_crypto::{AcmeSigner, Csr, CsrBuilder, KeyAlgorithm};
 use lers_proto::{
@@ -120,7 +120,7 @@ impl ScriptedTransport {
         self.script().steps.len()
     }
 
-    fn answer(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, CoreError> {
+    fn answer(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, HttpError> {
         let (parts, body) = request.into_parts();
         let uri = parts.uri.to_string();
         let mut script = self.script();
@@ -131,12 +131,12 @@ impl ScriptedTransport {
             body,
         });
         let Some(step) = script.steps.pop_front() else {
-            return Err(CoreError::Transport(
+            return Err(HttpError::Transport(
                 format!("script exhausted: {} {uri}", parts.method).into(),
             ));
         };
         if step.method != parts.method || step.url != uri {
-            return Err(CoreError::Transport(
+            return Err(HttpError::Transport(
                 format!(
                     "expected {} {}, got {} {uri}",
                     step.method, step.url, parts.method
@@ -152,7 +152,7 @@ impl HttpTransport for ScriptedTransport {
     fn send(
         &self,
         request: Request<Vec<u8>>,
-    ) -> impl Future<Output = Result<Response<Vec<u8>>, CoreError>> + Send {
+    ) -> impl Future<Output = Result<Response<Vec<u8>>, HttpError>> + Send {
         future::ready(self.answer(request))
     }
 }
@@ -276,8 +276,8 @@ async fn connect(
     transport: &ScriptedTransport,
     retry_policy: RetryPolicy,
 ) -> Result<AcmeClient<Unregistered, ScriptedTransport>, CoreError> {
-    let directory_url =
-        Url::parse(DIRECTORY_URL).map_err(|error| CoreError::Transport(error.into()))?;
+    let directory_url = Url::parse(DIRECTORY_URL)
+        .map_err(|error| CoreError::Http(HttpError::Transport(error.into())))?;
     AcmeClient::connect(transport.clone(), &directory_url, retry_policy).await
 }
 

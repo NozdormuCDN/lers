@@ -2,6 +2,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
 use lers_crypto::AcmeSigner;
+use lers_http::{HttpTransport, ReqwestTransport};
 use lers_proto::{
     Account, AccountStatus, AriCertId, Directory, NewAccount, NewOrder, Order, OrderStatus,
     RenewalInfo, RevocationReason, RevokeCertificate, base64url,
@@ -12,10 +13,8 @@ use url::Url;
 
 use crate::client_state::{AccountBound, ClientState, Unregistered};
 use crate::core_error::CoreError;
-use crate::http_transport::HttpTransport;
 use crate::order_flow::OrderFlow;
 use crate::order_state::Pending;
-use crate::reqwest_transport::ReqwestTransport;
 use crate::retry_after::RetryAfter;
 use crate::retry_policy::RetryPolicy;
 use crate::transport_pipeline::{AcmeResponse, JwsIdentity, SignedRequest, TransportPipeline};
