@@ -1119,9 +1119,11 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

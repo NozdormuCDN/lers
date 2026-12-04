@@ -5,14 +5,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use lers_dns::{DynDnsProvider, ProviderRegistry};
+use lers_dns::{DynDnsProvider, ProviderConfig, ProviderRegistry};
 use lers_proto::{ChallengeType, SubjectId};
 use zeroize::Zeroizing;
 
 use crate::challenge_kind::{ChallengeKind, ChallengeMismatch};
 use crate::challenge_setup::{ChallengeMethod, DEFAULT_ALPN_LISTEN, DEFAULT_HTTP_LISTEN};
 use crate::cli_error::CliError;
-use crate::lers_config::ConfigIssue;
+use crate::lers_config::{self, ConfigIssue};
 
 /// How the CA's challenges are answered.
 #[derive(Debug, Args)]
@@ -45,7 +45,8 @@ pub(crate) struct ChallengeArgs {
     dns_provider: Option<String>,
     /// DNS provider configuration file (TOML)
     ///
-    /// The whole file is the provider's configuration table.
+    /// The whole file is the provider's configuration table. A setting can be kept in a separate
+    /// file: `<key>_file = "<path>"` sets `<key>` to the content of that file.
     #[arg(long, value_name = "FILE", requires = "dns_provider")]
     dns_config: Option<PathBuf>,
 }
@@ -121,19 +122,15 @@ impl ChallengeArgs {
 fn dns_provider(kind: &str, config: Option<&Path>) -> Result<DynDnsProvider, CliError> {
     let config = match config {
         Some(path) => read_provider_config(path)?,
-        None => toml::Table::new(),
+        None => ProviderConfig::default(),
     };
-    ProviderRegistry::with_builtin_providers()
-        .build(kind, &config)
-        .map_err(|source| CliError::DnsProvider {
-            name: kind.to_owned(),
-            source,
-        })
+    lers_config::build_dns_provider(&ProviderRegistry::with_builtin_providers(), kind, config)
+        .map_err(|source| CliError::dns_provider(kind.to_owned(), source))
 }
 
 /// Reads a DNS provider configuration file. The content may contain credentials, so the buffer is
 /// zeroized on drop.
-fn read_provider_config(path: &Path) -> Result<toml::Table, CliError> {
+fn read_provider_config(path: &Path) -> Result<ProviderConfig, CliError> {
     let text = Zeroizing::new(
         fs::read_to_string(path).map_err(|source| CliError::ReadFile {
             path: path.to_owned(),

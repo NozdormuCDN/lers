@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
 use crate::dyn_dns_provider::DynDnsProvider;
+use crate::provider_config::ProviderConfig;
 
 /// DNS provider that [`ProviderRegistry`] can build by name from configuration.
 #[diagnostic::on_unimplemented(
@@ -17,7 +17,11 @@ pub trait ConfigurableProvider: DnsProvider + Sized + 'static {
     const KIND: &'static str;
     /// One-sentence description shown by `lers dns list`.
     const DESCRIPTION: &'static str;
-    /// Explicit config struct for this provider.
+    /// Explicit config struct for this provider, deserialized from a [`ProviderConfig`].
+    ///
+    /// Keep credentials in [`SecretString`](secrecy::SecretString) fields. No field name may end
+    /// in `_file`: such keys are file references (see
+    /// [`ProviderConfig::resolve_file_references`]).
     type Config: DeserializeOwned;
 
     /// Builds an instance from its config.
@@ -40,7 +44,7 @@ pub struct ProviderInfo {
 #[derive(Clone, Copy, Debug)]
 struct ProviderFactory {
     description: &'static str,
-    build: fn(serde_json::Value) -> Result<DynDnsProvider, DnsError>,
+    build: fn(&ProviderConfig) -> Result<DynDnsProvider, DnsError>,
 }
 
 /// Registry that builds DNS provider instances by name and config.
@@ -97,36 +101,34 @@ impl ProviderRegistry {
         })
     }
 
-    /// Builds an instance from any serializable config value.
+    /// Builds an instance from its configuration.
     ///
-    /// The value can be a `serde_json::Value`, a `toml::Table` or a struct.
+    /// The configuration is deserialized straight into the provider's `Config` type, which keeps
+    /// its own copy of each credential. File references are left as they are: this method never
+    /// reads files. For a configuration from a trusted source, call
+    /// [`ProviderConfig::resolve_file_references`] first.
     ///
     /// # Errors
     ///
     /// Returns [`DnsError::UnknownProvider`] if `kind` is not registered, and
-    /// [`DnsError::InvalidConfig`] if the config cannot be deserialized into the provider's
-    /// `Config`.
-    pub fn build(&self, kind: &str, config: impl Serialize) -> Result<DynDnsProvider, DnsError> {
+    /// [`DnsError::InvalidConfig`] if the configuration does not fit the provider's `Config`.
+    /// The provider's [`from_config`](ConfigurableProvider::from_config) may return other errors.
+    pub fn build(&self, kind: &str, config: &ProviderConfig) -> Result<DynDnsProvider, DnsError> {
         let Some(factory) = self.factories.get(kind) else {
             return Err(DnsError::UnknownProvider {
                 kind: kind.to_owned(),
             });
         };
-        let value = serde_json::to_value(config).map_err(|source| DnsError::InvalidConfig {
-            kind: kind.to_owned(),
-            source,
-        })?;
-        (factory.build)(value)
+        (factory.build)(config)
     }
 }
 
 fn build_provider<P: ConfigurableProvider>(
-    config: serde_json::Value,
+    config: &ProviderConfig,
 ) -> Result<DynDnsProvider, DnsError> {
-    let config: P::Config =
-        serde_json::from_value(config).map_err(|source| DnsError::InvalidConfig {
-            kind: P::KIND.to_owned(),
-            source,
-        })?;
+    let config: P::Config = config.parse().map_err(|source| DnsError::InvalidConfig {
+        kind: P::KIND.to_owned(),
+        source: Box::new(source),
+    })?;
     Ok(DynDnsProvider::new(P::from_config(config)?))
 }

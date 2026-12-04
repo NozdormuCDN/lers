@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
+use std::mem;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::time::Duration;
 
 use lers_core::{AriUsage, CertificateSpec, RenewalPolicy, TermsOfService};
 use lers_crypto::KeyAlgorithm;
-use lers_dns::{DynDnsProvider, ProviderRegistry};
+use lers_dns::{DnsError, DynDnsProvider, ProviderConfig, ProviderRegistry};
 use lers_storage::{AccountId, CertName};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -109,9 +110,10 @@ pub(crate) struct DnsProviderSettings {
     pub(crate) name: String,
     /// Provider kind; see `lers dns list`.
     pub(crate) kind: String,
-    /// Configuration passed to the provider.
+    /// Configuration passed to the provider. Settings kept in files (`<key>_file`) are read when
+    /// the provider is built.
     #[serde(default)]
-    pub(crate) config: toml::Table,
+    pub(crate) config: ProviderConfig,
 }
 
 /// `[[tenant]]`: one ACME account and its certificates.
@@ -310,20 +312,20 @@ impl LersConfig {
     }
 
     /// Builds every configured DNS provider instance, so that configuration errors surface early.
+    ///
+    /// Settings kept in files (`<key>_file`) are read here. The provider configurations move into
+    /// the providers: afterwards `self` keeps only the names and kinds of the providers, and each
+    /// credential is held once, by its provider.
     pub(crate) fn build_dns_providers(
-        &self,
+        &mut self,
         registry: &ProviderRegistry,
     ) -> Result<BTreeMap<String, DynDnsProvider>, CliError> {
         self.dns_providers
-            .iter()
+            .iter_mut()
             .map(|settings| {
-                registry
-                    .build(&settings.kind, &settings.config)
+                build_dns_provider(registry, &settings.kind, mem::take(&mut settings.config))
                     .map(|provider| (settings.name.clone(), provider))
-                    .map_err(|source| CliError::DnsProvider {
-                        name: settings.name.clone(),
-                        source,
-                    })
+                    .map_err(|source| CliError::dns_provider(settings.name.clone(), source))
             })
             .collect()
     }
@@ -654,6 +656,24 @@ impl ConfigIssue {
     }
 }
 
+/// Builds a DNS provider after reading the settings that its configuration keeps in files. An
+/// unknown kind is reported before any file is read.
+pub(crate) fn build_dns_provider(
+    registry: &ProviderRegistry,
+    kind: &str,
+    mut config: ProviderConfig,
+) -> Result<DynDnsProvider, DnsError> {
+    if registry.contains(kind) {
+        config
+            .resolve_file_references()
+            .map_err(|source| DnsError::InvalidConfig {
+                kind: kind.to_owned(),
+                source: Box::new(source),
+            })?;
+    }
+    registry.build(kind, &config)
+}
+
 fn default_check_interval_secs() -> NonZeroU64 {
     DEFAULT_CHECK_INTERVAL_SECS
 }
@@ -706,7 +726,7 @@ kind = "memory"
 
     #[test]
     fn example_config_deserializes_and_validates() -> Result<(), CliError> {
-        let config =
+        let mut config =
             LersConfig::from_toml(EXAMPLE).map_err(|issue| issue.at(Path::new("example")))?;
         assert_eq!(config.tenants.len(), 2);
         let names: Vec<&str> = config.certificate_names().map(CertName::as_str).collect();
@@ -918,11 +938,67 @@ directory = "letsencrypt-staging"
     #[test]
     fn provider_configs_are_validated_by_the_registry() -> Result<(), CliError> {
         let text = "[daemon]\nstorage = \"/x\"\n[[dns_provider]]\nname = \"hook\"\nkind = \"exec\"\n[dns_provider.config]\ncommand = \"/bin/true\"\ntimeout_secs = 0\n";
-        let config = LersConfig::from_toml(text).map_err(|issue| issue.at(Path::new("t")))?;
+        let mut config = LersConfig::from_toml(text).map_err(|issue| issue.at(Path::new("t")))?;
         let result = config.build_dns_providers(&ProviderRegistry::with_builtin_providers());
         assert!(
-            matches!(&result, Err(CliError::DnsProvider { name, .. }) if name == "hook"),
+            matches!(&result, Err(CliError::DnsProvider { name, help: None, .. }) if name == "hook"),
             "{result:?}"
+        );
+
+        // Only an unknown kind gets the hint to list the kinds.
+        let text =
+            "[daemon]\nstorage = \"/x\"\n[[dns_provider]]\nname = \"cloud\"\nkind = \"nope\"\n";
+        let mut config = LersConfig::from_toml(text).map_err(|issue| issue.at(Path::new("t")))?;
+        let result = config.build_dns_providers(&ProviderRegistry::with_builtin_providers());
+        assert!(
+            matches!(&result, Err(CliError::DnsProvider { name, help: Some(_), .. })
+                if name == "cloud"),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_settings_can_be_kept_in_files() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let token = dir.path().join("token");
+        let text = format!(
+            "[daemon]\nstorage = \"/x\"\n[[dns_provider]]\nname = \"hook\"\nkind = \"exec\"\n\
+             [dns_provider.config]\ncommand = \"/bin/true\"\n\
+             [dns_provider.config.env]\nAPI_TOKEN_file = {}\n",
+            toml::Value::String(token.display().to_string())
+        );
+        let registry = ProviderRegistry::with_builtin_providers();
+
+        let mut config = LersConfig::from_toml(&text).map_err(|issue| issue.at(Path::new("t")))?;
+        let error = config
+            .build_dns_providers(&registry)
+            .err()
+            .ok_or("a missing credential file should be rejected")?;
+        let chain = report::error_chain(&error);
+        assert!(
+            chain.starts_with("failed to build DNS provider `hook`"),
+            "{chain}"
+        );
+        assert!(
+            chain.contains(&format!(
+                "cannot read `{}`, named by `env.API_TOKEN_file`",
+                token.display()
+            )),
+            "{chain}"
+        );
+
+        fs::write(&token, "s3cr3t-token\n")?;
+        let mut config = LersConfig::from_toml(&text).map_err(|issue| issue.at(Path::new("t")))?;
+        let providers = config.build_dns_providers(&registry)?;
+        assert_eq!(
+            providers.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["hook"]
+        );
+        // The configuration moved into the provider, which holds the only copy of the token.
+        assert_eq!(
+            format!("{:?}", config.dns_providers[0].config),
+            "ProviderConfig({})"
         );
         Ok(())
     }

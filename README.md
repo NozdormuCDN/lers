@@ -49,6 +49,10 @@ renames and Unix signals.
   `native-tls`, `rsa` (RUSTSEC-2023-0071), `ring` and `rustls-pemfile`.
 - Private keys, PEM buffers, HMAC keys and credentials live in `zeroize` / `secrecy` types, and
   their `Debug` output is redacted.
+- DNS provider settings are parsed into a tree that zeroizes its strings on drop, and each provider
+  deserializes its configuration straight from that tree. Errors name the setting but never repeat
+  its value. Credentials can stay in separate files (`<key>_file`); `ProviderRegistry` never reads
+  them, so only a caller that trusts the configuration resolves them.
 - Library crates never read environment variables; all configuration is passed in explicitly.
   Clippy's `disallowed-methods` enforces this.
 - `unsafe_code` is forbidden workspace-wide. `FsStore` creates private key files with mode
@@ -109,6 +113,4 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 - Post-quantum certificates: ML-DSA keys and Merkle Tree Certificates, including landmark-relative
   certificates (draft-ietf-plants-merkle-tree-certs). Let's Encrypt aims to make MTCs generally
   available in early February 2027.
-- Keep DNS provider credentials in secret types end to end. Today they pass through
-  `toml::Table` / `serde_json::Value` while providers are built.
 - Cloud DNS providers.

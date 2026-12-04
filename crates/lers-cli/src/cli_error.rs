@@ -90,16 +90,16 @@ pub(crate) enum CliError {
 
     /// Building a DNS provider failed.
     #[error("failed to build DNS provider `{name}`")]
-    #[diagnostic(
-        code(lers::dns::provider),
-        help("run `lers dns list` to see the available provider kinds")
-    )]
+    #[diagnostic(code(lers::dns::provider))]
     DnsProvider {
         /// Provider name.
         name: String,
         /// Underlying error.
         #[source]
         source: DnsError,
+        /// Hint for an unknown provider kind; the causes explain any other error.
+        #[help]
+        help: Option<&'static str>,
     },
 
     /// The challenge type does not fit the certificate subjects or an option.
@@ -371,4 +371,13 @@ pub(crate) enum CliError {
     #[error(transparent)]
     #[diagnostic(code(lers::crypto))]
     Crypto(#[from] CryptoError),
+}
+
+impl CliError {
+    /// Wraps the error that building the DNS provider `name` returned.
+    pub(crate) fn dns_provider(name: String, source: DnsError) -> Self {
+        let help = matches!(source, DnsError::UnknownProvider { .. })
+            .then_some("run `lers dns list` to see the available provider kinds");
+        Self::DnsProvider { name, source, help }
+    }
 }

@@ -38,6 +38,11 @@ ari = "prefer"
 
 # DNS provider instances. See `lers dns list` for the possible `kind` values; `config` is passed to
 # the provider.
+#
+# Any setting `<key>` in `config`, in any of its tables, can be kept in a separate file instead:
+# `<key>_file = "<path>"` sets `<key>` to the content of that file, without the line breaks at its
+# end. lers reads these files whenever it builds the providers: at startup, on reload and with
+# --check. Give them mode 0600 as well.
 [[dns_provider]]
 name = "corp-dns"
 kind = "exec"
@@ -56,6 +61,8 @@ propagation_timeout_secs = 300
 # values are kept as SecretString and redacted in debug output.
 [dns_provider.config.env]
 DNS_API_TOKEN = "replace-me"
+# Or keep the token out of this file:
+# DNS_API_TOKEN_file = "/etc/lers/dns-api-token"
 
 # Programs to run after a certificate was issued or renewed, for example to reload the web server
 # that uses it. A hook runs as <command> <args...> in an empty environment that holds only PATH,

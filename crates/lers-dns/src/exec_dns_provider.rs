@@ -39,7 +39,9 @@ pub struct ExecDnsConfig {
     pub timeout_secs: NonZeroU64,
     /// Extra environment variables injected into the child process, usually API credentials.
     ///
-    /// Values are protected by [`SecretString`].
+    /// Values are protected by [`SecretString`]. In a [`ProviderConfig`](crate::ProviderConfig),
+    /// `<NAME>_file` can name a file that holds the value of `<NAME>`; see
+    /// [`ProviderConfig::resolve_file_references`](crate::ProviderConfig::resolve_file_references).
     #[serde(default)]
     pub env: BTreeMap<String, SecretString>,
     /// `PATH` for the child process.

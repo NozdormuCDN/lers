@@ -463,6 +463,57 @@ async fn issue_checks_its_inputs_before_contacting_the_ca() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn issue_reads_dns_provider_settings_from_files() -> TestResult {
+    let dir = TempDir::new()?;
+    let store = FsStore::new(dir.path());
+    let storage = path_str(dir.path())?;
+    save_account(&store).await?;
+    let token = dir.path().join("token");
+    let dns_config = dir.path().join("dns.toml");
+    fs::write(
+        &dns_config,
+        format!(
+            "command = \"/bin/true\"\n[env]\nAPI_TOKEN_file = {}\n",
+            toml::Value::String(path_str(&token)?.to_owned())
+        ),
+    )?;
+    let args = [
+        "cert",
+        "issue",
+        "-d",
+        "dns.example.com",
+        "--challenge",
+        "dns",
+        "--dns-provider",
+        "exec",
+        "--dns-config",
+        path_str(&dns_config)?,
+        "--storage",
+        storage,
+    ];
+
+    // A credential file that cannot be read stops the command before the CA is contacted.
+    let run = lers(&args);
+    assert!(!run.success);
+    assert!(run.stderr.contains("API_TOKEN_file"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("No such file or directory"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("ca.test"), "{}", run.stderr);
+
+    // With the file in place, the provider builds and the command gets as far as the
+    // unreachable CA.
+    fs::write(&token, "s3cr3t-token\n")?;
+    let run = lers(&args);
+    assert!(!run.success);
+    assert!(run.stderr.contains("ca.test"), "{}", run.stderr);
+    assert!(!run.stderr.contains("s3cr3t-token"), "{}", run.stderr);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn inspect_shows_the_chain_a_tls_server_presents() -> TestResult {
     let root_key = KeyPair::generate()?;
