@@ -1,0 +1,10 @@
+# rustfmt settings that follow the Google Rust style guide.
+# The guide also recommends `hex_literal_case = "Lower"`, `format_macro_matchers = true` and
+# `imports_granularity = "Module"`, but those options are unstable in rustfmt. The guide allows
+# code bases on stable Rust to skip them, so code review upholds these three by hand.
+edition = "2024"
+style_edition = "2024"
+max_width = 100
+newline_style = "Unix"
+use_field_init_shorthand = true
+use_try_shorthand = true

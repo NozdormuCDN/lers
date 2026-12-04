@@ -1,0 +1,27 @@
+[package]
+name = "lers-crypto"
+description = "aws-lc-rs cryptography foundation for lers: zeroizing private keys, JWK/JWS, CSRs and TLS-ALPN-01 certificates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+lers-proto.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+x509-parser.workspace = true
+
+[lints]
+workspace = true

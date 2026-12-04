@@ -1,0 +1,198 @@
+use std::io;
+use std::path::PathBuf;
+
+use lers_core::CoreError;
+use lers_crypto::CryptoError;
+use lers_dns::DnsError;
+use lers_proto::ProtoError;
+use lers_storage::{AccountId, CertName, StorageError};
+use miette::Diagnostic;
+use thiserror::Error;
+use url::Url;
+
+use crate::challenge_kind::ChallengeMismatch;
+
+/// Command-line errors. Every variant has a stable diagnostic code that scripts can match on.
+#[derive(Debug, Error, Diagnostic)]
+pub(crate) enum CliError {
+    /// Reading a file failed.
+    #[error("failed to read `{}`", .path.display())]
+    #[diagnostic(code(lers::io::read))]
+    ReadFile {
+        /// File path.
+        path: PathBuf,
+        /// Underlying error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// The PEM file contains no certificate.
+    #[error("no PEM certificate found in `{}`", .path.display())]
+    #[diagnostic(code(lers::pem::empty))]
+    NoCertificate {
+        /// File path.
+        path: PathBuf,
+    },
+
+    /// PEM parsing failed.
+    #[error("`{}` is not a valid PEM file: {message}", .path.display())]
+    #[diagnostic(code(lers::pem::invalid))]
+    InvalidPem {
+        /// File path.
+        path: PathBuf,
+        /// Reason given by the parser.
+        message: String,
+    },
+
+    /// The EAB HMAC key cannot be decoded.
+    #[error("EAB HMAC key in `{}` is not valid base64url", .path.display())]
+    #[diagnostic(
+        code(lers::eab::invalid),
+        help("save the CA-provided HMAC key in the file as is, ideally with mode 0600")
+    )]
+    InvalidEabKey {
+        /// File path.
+        path: PathBuf,
+        /// Decoding error.
+        #[source]
+        source: ProtoError,
+    },
+
+    /// Syntax or type error in the configuration. Only the location and the reason are reported,
+    /// never the original text, so that credentials are not printed to the terminal.
+    #[error("line {line}, column {column} of configuration file `{}`: {message}", .path.display())]
+    #[diagnostic(
+        code(lers::config::syntax),
+        help("check field names and values against examples/lers.example.toml")
+    )]
+    ConfigSyntax {
+        /// File path.
+        path: PathBuf,
+        /// Line number, starting at 1.
+        line: usize,
+        /// Column number, starting at 1.
+        column: usize,
+        /// Reason given by the parser.
+        message: String,
+    },
+
+    /// Invalid cross-references or combination of values in the configuration.
+    #[error("invalid configuration file `{}`: {reason}", .path.display())]
+    #[diagnostic(code(lers::config::invalid))]
+    ConfigInvalid {
+        /// File path.
+        path: PathBuf,
+        /// Reason.
+        reason: String,
+    },
+
+    /// Building a DNS provider failed.
+    #[error("failed to build DNS provider `{name}`")]
+    #[diagnostic(
+        code(lers::dns::provider),
+        help("run `lers dns list` to see the available provider kinds")
+    )]
+    DnsProvider {
+        /// Provider name.
+        name: String,
+        /// Underlying error.
+        #[source]
+        source: DnsError,
+    },
+
+    /// The challenge type does not fit the certificate subjects or the DNS provider setting.
+    #[error(transparent)]
+    #[diagnostic(code(lers::challenge::mismatch))]
+    ChallengeMismatch(#[from] ChallengeMismatch),
+
+    /// The account does not exist.
+    #[error("account `{account}` does not exist")]
+    #[diagnostic(
+        code(lers::account::missing),
+        help("register it first with `lers account register --account <NAME>`")
+    )]
+    AccountNotFound {
+        /// Account name.
+        account: AccountId,
+    },
+
+    /// The account already exists.
+    #[error("account `{account}` already exists")]
+    #[diagnostic(
+        code(lers::account::exists),
+        help("use another `--account` name; `lers account info` shows the existing one")
+    )]
+    AccountExists {
+        /// Account name.
+        account: AccountId,
+    },
+
+    /// The certificate does not exist.
+    #[error("certificate `{name}` does not exist")]
+    #[diagnostic(
+        code(lers::cert::missing),
+        help("run `lers cert inspect` to list the saved certificates")
+    )]
+    CertificateNotFound {
+        /// Certificate name.
+        name: CertName,
+    },
+
+    /// The CA requires agreement to its terms of service.
+    #[error("the CA requires agreement to its terms of service: {terms}")]
+    #[diagnostic(
+        code(lers::account::terms),
+        help("read the terms, then add `--accept-tos`")
+    )]
+    TermsNotAccepted {
+        /// URL of the terms.
+        terms: Url,
+    },
+
+    /// An irreversible action was not confirmed.
+    #[error("{action} cannot be undone and needs explicit confirmation")]
+    #[diagnostic(code(lers::confirm), help("add `--yes` after double-checking"))]
+    ConfirmationRequired {
+        /// The action, phrased to start the message (for example "revoking the certificate").
+        action: &'static str,
+    },
+
+    /// A feature planned for a later phase.
+    #[error("{feature} is not implemented yet")]
+    #[diagnostic(
+        code(lers::not_yet_implemented),
+        help(
+            "planned for Phase 2; Phase 1 covers the protocol, cryptography, challenge solving, \
+             storage and the daemon skeleton"
+        )
+    )]
+    NotYetImplemented {
+        /// Feature name.
+        feature: &'static str,
+    },
+
+    /// Installing the signal handlers failed.
+    #[error("failed to install signal handlers")]
+    #[diagnostic(code(lers::daemon::signal))]
+    Signal(#[source] io::Error),
+
+    /// Writing the output failed.
+    #[error("failed to write output")]
+    #[diagnostic(code(lers::io::output))]
+    Output(#[from] io::Error),
+
+    /// ACME protocol or transport error.
+    #[error(transparent)]
+    #[diagnostic(code(lers::acme))]
+    Core(#[from] CoreError),
+
+    /// Storage error.
+    #[error(transparent)]
+    #[diagnostic(code(lers::storage))]
+    Storage(#[from] StorageError),
+
+    /// Cryptography error.
+    #[error(transparent)]
+    #[diagnostic(code(lers::crypto))]
+    Crypto(#[from] CryptoError),
+}

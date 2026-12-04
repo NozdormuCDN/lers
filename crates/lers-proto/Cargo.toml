@@ -1,0 +1,21 @@
+[package]
+name = "lers-proto"
+description = "Strongly typed protocol primitives and RFC 8555/8737/8738/9773/7807 data models."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+idna.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

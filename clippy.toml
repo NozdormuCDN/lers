@@ -1,0 +1,23 @@
+# Tests may use `expect` / `unwrap` (the Google guide allows panicking assertions in tests);
+# non-test code is still covered by the deny rules in `[workspace.lints.clippy]`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Library crates must never read global environment variables implicitly: multi-tenant
+# configuration has to be passed in through an explicit config.
+disallowed-methods = [
+    { path = "std::env::var", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::var_os", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::vars", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+    { path = "std::env::vars_os", reason = "library code must not read environment variables implicitly; pass values through an explicit config" },
+]
+
+doc-valid-idents = [
+    "..",
+    "ClientHello",
+    "CertID",
+    "CertifiedKey",
+    "Punycode",
+    "PKCS",
+    "TypeState",
+]

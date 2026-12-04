@@ -1,0 +1,130 @@
+# Continuous integration. Each job runs exactly the commands listed under "Development gates" in
+# README.md, so every check can be reproduced locally.
+#
+# Supply chain:
+# - actions are pinned to full commit SHAs copied from their official repositories; the release
+#   tag is noted next to each SHA;
+# - the Rust toolchain comes from rust-toolchain.toml (`rustup toolchain install` with no
+#   arguments installs the active toolchain and its listed components);
+# - cargo-deny is pinned to an exact version;
+# - the Pebble images are pinned by digest in docker-compose.pebble.yml.
+#
+# There is deliberately no `concurrency` group: every pushed head gets its own complete run.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Workspace, all features
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: lers-dns feature combinations
+        run: |
+          cargo clippy -p lers-dns --all-targets --no-default-features -- -D warnings
+          cargo clippy -p lers-dns --all-targets --no-default-features --features provider-memory -- -D warnings
+          cargo clippy -p lers-dns --all-targets --no-default-features --features provider-exec -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Tests
+        run: cargo test --workspace --all-features
+      - name: CLI smoke tests
+        run: |
+          cargo run --bin lers -- --help
+          cargo run --bin lers -- daemon --help
+          cargo run --bin lers -- daemon --check -c examples/lers.example.toml
+
+  docs:
+    name: rustdoc
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo doc --workspace --no-deps --all-features
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-deny@0.20.2
+      - run: cargo deny check
+
+  pebble:
+    name: Pebble end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Start Pebble
+        run: docker compose -f docker-compose.pebble.yml up -d
+      - name: Wait for the ACME directory
+        run: |
+          for _ in $(seq 1 60); do
+            if curl --silent --fail --insecure https://localhost:14000/dir > /dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Pebble did not serve its directory within 60 seconds" >&2
+          exit 1
+      - name: Copy the minica root out of the container
+        run: |
+          mkdir -p crates/lers-core/tests/fixtures
+          docker compose -f docker-compose.pebble.yml cp \
+            pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
+          test -s crates/lers-core/tests/fixtures/pebble.minica.pem
+      - name: End-to-end tests
+        run: cargo test -p lers-core --test pebble -- --ignored
+      - name: Pebble logs
+        if: failure()
+        run: docker compose -f docker-compose.pebble.yml logs
+      - name: Stop Pebble
+        if: always()
+        run: docker compose -f docker-compose.pebble.yml down

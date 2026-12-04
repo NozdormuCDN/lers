@@ -1,0 +1,25 @@
+[package]
+name = "lers-solver"
+description = "Challenge solving layer for lers: cancellation-safe ChallengeLease, concurrency policy scheduling and a rustls ALPN multiplexer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+lers-crypto.workspace = true
+lers-dns.workspace = true
+lers-proto.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+lers-dns = { workspace = true, features = ["provider-memory"] }
+rustls-pki-types.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+x509-parser.workspace = true
+
+[lints]
+workspace = true
