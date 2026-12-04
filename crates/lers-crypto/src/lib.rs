@@ -3,7 +3,7 @@
 //! - [`PrivateKeyMaterial`]: holds a PKCS#8 DER private key, zeroizes it on `Drop` and never
 //!   prints it in `Debug`.
 //! - [`AcmeSigner`]: the account key signer, which produces the JWK, the RFC 7638 thumbprint,
-//!   JWS signatures and EAB signatures.
+//!   JWS signatures, EAB signatures and the inner JWS of an account key rollover.
 //! - [`CsrBuilder`]: a type-safe CSR builder.
 //! - [`build_tls_alpn_01_cert`]: builds the RFC 8737 `acme-tls/1` self-signed challenge
 //!   certificate.
