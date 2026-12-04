@@ -340,6 +340,34 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
         })
     }
 
+    /// Lifts the delay that earlier failures put on the next automatic attempt to renew the
+    /// certificate, for example after the configuration was fixed, and returns whether there was
+    /// one. A delay the CA asked for with `Retry-After`, as with `rateLimited` errors, stays. The
+    /// failures still count, so another one delays the next attempt longer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenewError::Storage`] if the renewal state cannot be read or saved.
+    pub async fn clear_backoff(&self, name: &CertName) -> Result<bool, RenewError> {
+        let Some(mut state) = self
+            .store
+            .load_renewal_state(name)
+            .await
+            .map_err(RenewError::Storage)?
+        else {
+            return Ok(false);
+        };
+        if state.retry_at.is_none() || state.retry_at_from_ca {
+            return Ok(false);
+        }
+        state.retry_at = None;
+        self.store
+            .save_renewal_state(name, &state)
+            .await
+            .map_err(RenewError::Storage)?;
+        Ok(true)
+    }
+
     /// Issues a new certificate now, whatever `plan` decided, then saves, publishes and deploys
     /// it like [`check`](Self::check). `plan` must come from [`plan`](Self::plan) for the same
     /// certificate.

@@ -747,13 +747,19 @@ async fn failures_back_off_and_follow_the_ca_retry_after() -> TestResult {
         .message;
     assert!(message.contains("the CA refused the order"), "{message}");
 
-    // Until then, checks wait without contacting the CA.
+    // Until then, checks wait without contacting the CA, and the CA's delay cannot be lifted.
     let checked = harness.check().await;
     let CheckOutcome::BackingOff { until } = checked.outcome else {
         panic!("the renewer backs off: {checked:?}");
     };
     assert_eq!(Some(until), state.retry_at);
     assert_eq!(ca.new_orders().len(), 1);
+    assert!(
+        !harness
+            .renewer
+            .clear_backoff(harness.certificate.name())
+            .await?
+    );
 
     // Renewing explicitly ignores the backoff; another failure doubles the local delay.
     ca.reject_next_order(Rejection {
@@ -779,7 +785,16 @@ async fn failures_back_off_and_follow_the_ca_retry_after() -> TestResult {
         "{retry_at}"
     );
 
+    // The local delay can be lifted, for example after the configuration was fixed.
+    assert!(
+        harness
+            .renewer
+            .clear_backoff(harness.certificate.name())
+            .await?
+    );
     let plan = harness.renewer.plan(&mut harness.certificate, noop).await?;
+    assert_eq!(plan.action(), PlannedAction::Issue);
+    assert_eq!(plan.state().failures, 2, "the failures still count");
     harness
         .renewer
         .renew(&mut harness.certificate, plan, no_deploy, noop)
