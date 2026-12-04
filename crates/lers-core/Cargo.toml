@@ -29,7 +29,8 @@ x509-parser.workspace = true
 
 [dev-dependencies]
 lers-dns.workspace = true
-rcgen.workspace = true
+# `x509-parser` lets the renewer tests' mock CA sign the CSRs it receives.
+rcgen = { workspace = true, features = ["x509-parser"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 
 [lints]
