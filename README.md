@@ -9,15 +9,18 @@ is configured explicitly, so one process can serve many accounts and CAs.
 registration, orders, DNS-01 / HTTP-01 / TLS-ALPN-01 challenges, finalization, download, ARI,
 revocation and account deactivation. The `Issuer` engine in `lers-core` drives one order along
 that path: it reuses valid authorizations, validates the rest concurrently, honors `Retry-After`,
-and handles certificate profiles, ARI `replaces` and alternate chains. The Pebble end-to-end
-tests issue and renew certificates through it and validate all three challenge types: DNS-01
-through Pebble's test DNS server, HTTP-01 and TLS-ALPN-01 against the standalone servers in
-`lers-solver`. In the CLI, `cert issue` obtains a certificate through the built-in HTTP-01
-server, a webroot, the built-in TLS-ALPN-01 listener or a DNS provider and saves it to the storage
-directory, and `cert inspect --remote` shows the certificate a TLS server presents. Issuing due
-renewals and `account key-rollover` still stop with a "not implemented yet" error (see the roadmap
-below). The daemon already loads stored certificates into `CertWatch` channels for hot reload,
-schedules renewal checks and reloads its configuration on SIGHUP.
+and handles certificate profiles, ARI `replaces` and alternate chains. The `Renewer` keeps
+certificates valid: it fetches ARI as the CA's `Retry-After` directs, renews at a random time
+inside the suggested window, backs off after failures and keeps that state in storage across
+restarts. The Pebble end-to-end tests issue and renew certificates through it and validate all
+three challenge types: DNS-01 through Pebble's test DNS server, HTTP-01 and TLS-ALPN-01 against
+the standalone servers in `lers-solver`. In the CLI, `cert issue` obtains a certificate through
+the built-in HTTP-01 server, a webroot, the built-in TLS-ALPN-01 listener or a DNS provider and
+saves it to the storage directory, `cert renew` renews the stored certificates that are due, and
+`cert inspect --remote` shows the certificate a TLS server presents. `account key-rollover` still
+stops with a "not implemented yet" error (see the roadmap below). The daemon already loads stored
+certificates into `CertWatch` channels for hot reload, schedules renewal checks and reloads its
+configuration on SIGHUP.
 
 ## Workspace
 
@@ -27,8 +30,8 @@ schedules renewal checks and reloads its configuration on SIGHUP.
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates |
 | `lers-dns` | `DnsProvider` trait, provider registry, built-in `memory` and `exec` providers, propagation checks |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
-| `lers-storage` | `AccountStore` / `CertStore` traits, `MemoryStore` and the atomic `FsStore` |
-| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, `CertWatch` hot reload |
+| `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore` |
+| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload |
 | `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands |
 
 The CLI configuration format is documented in [`examples/lers.example.toml`](examples/lers.example.toml).
@@ -98,8 +101,7 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 
 ## Roadmap
 
-- Renewal in the CLI and daemon, including ARI-driven renewal; initial issuance in the daemon;
-  account key rollover.
+- Renewal and initial issuance in the daemon; account key rollover.
 - Post-quantum certificates: ML-DSA keys and Merkle Tree Certificates, including landmark-relative
   certificates (draft-ietf-plants-merkle-tree-certs). Let's Encrypt aims to make MTCs generally
   available in early February 2027.

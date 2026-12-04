@@ -42,17 +42,23 @@ fn host_ip() -> Result<IpAddr, Box<dyn Error>> {
     }
 }
 
-/// Returns the value of the `Serial number` line of a certificate summary.
-fn serial(summary: &str) -> Option<&str> {
+/// Returns the value of the line with this label in a certificate summary, such as
+/// `Serial number`.
+fn field<'summary>(summary: &'summary str, label: &str) -> Option<&'summary str> {
     summary
         .lines()
-        .find_map(|line| line.trim_start().strip_prefix("Serial number"))
+        .find_map(|line| line.trim_start().strip_prefix(label))
         .map(str::trim)
+}
+
+/// Returns the value of the `Serial number` line of a certificate summary.
+fn serial(summary: &str) -> Option<&str> {
+    field(summary, "Serial number")
 }
 
 #[test]
 #[ignore = "requires Pebble: docker compose -f docker-compose.pebble.yml up -d"]
-fn pebble_issues_replaces_and_inspects_with_the_cli() -> TestResult {
+fn pebble_issues_renews_and_inspects_with_the_cli() -> TestResult {
     let dir = TempDir::new()?;
     let storage = path_str(dir.path())?;
     let run = lers(&[
@@ -123,6 +129,11 @@ fn pebble_issues_replaces_and_inspects_with_the_cli() -> TestResult {
     let run = lers(&["cert", "inspect", "-n", &host, "--storage", storage]);
     assert!(run.success, "{}", run.stderr);
     assert_eq!(serial(&run.stdout), Some(second_serial.as_str()));
+    let third_serial = renew_with_the_cli(&host, storage, &run.stdout)?;
+    assert_ne!(second_serial, third_serial);
+    let run = lers(&["cert", "inspect", "-n", &host, "--storage", storage]);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(serial(&run.stdout), Some(third_serial.as_str()));
 
     let run = lers(&[
         "cert",
@@ -139,4 +150,57 @@ fn pebble_issues_replaces_and_inspects_with_the_cli() -> TestResult {
         run.stdout
     );
     Ok(())
+}
+
+/// Renews the certificate named `host`, whose `cert inspect` summary is `summary`: `cert renew`
+/// leaves it alone while the CA's ARI window says it is not due, and `--force` replaces it,
+/// naming it in the order. Returns the serial number of the new certificate.
+fn renew_with_the_cli(host: &str, storage: &str, summary: &str) -> Result<String, Box<dyn Error>> {
+    let ari_id = field(summary, "ARI ID").ok_or("no ARI ID")?;
+    let renew = [
+        "cert",
+        "renew",
+        "--http-listen",
+        "[::]:5002",
+        "--ca-bundle",
+        MINICA,
+        "--storage",
+        storage,
+    ];
+    let run = lers(&[&renew[..], &["--dry-run"]].concat());
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.starts_with(&format!("{host}  renew after ")),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains(" (CA's ARI suggested window)"),
+        "{}",
+        run.stdout
+    );
+    let run = lers(&renew);
+    assert!(run.success, "{}", run.stderr);
+    assert!(!run.stdout.contains("renewed"), "{}", run.stdout);
+
+    let run = lers(&[&renew[..], &["--force"]].concat());
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout
+            .contains(&format!("Certificate `{host}` renewed")),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr.contains(ari_id),
+        "the order must name the certificate it replaces: {}",
+        run.stderr
+    );
+    assert!(
+        field(&run.stdout, "Renewal")
+            .is_some_and(|renewal| renewal.ends_with(" (CA's ARI suggested window)")),
+        "the new certificate's ARI window is fetched right away: {}",
+        run.stdout
+    );
+    Ok(serial(&run.stdout).ok_or("no serial number")?.to_owned())
 }

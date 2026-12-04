@@ -116,8 +116,23 @@ mod tests {
     }
 
     #[test]
-    fn renew_days_conflicts_with_ari() {
-        let error = parse(&["cert", "renew", "--days", "30", "--ari"]).err();
+    fn renew_accepts_the_challenge_options_and_rejects_contradictions() {
+        let cli = parse(&[
+            "cert",
+            "renew",
+            "--days",
+            "30",
+            "--no-ari",
+            "--challenge",
+            "dns",
+            "--dns-provider",
+            "exec",
+            "--key-type",
+            "ec-p256",
+            "--force",
+        ]);
+        assert!(cli.is_ok(), "{cli:?}");
+        let error = parse(&["cert", "renew", "--force", "--dry-run"]).err();
         assert_eq!(
             error.map(|error| error.kind()),
             Some(ErrorKind::ArgumentConflict)
@@ -126,6 +141,11 @@ mod tests {
         assert_eq!(
             error.map(|error| error.kind()),
             Some(ErrorKind::ValueValidation)
+        );
+        let error = parse(&["cert", "renew", "--challenge", "dns"]).err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::MissingRequiredArgument)
         );
     }
 

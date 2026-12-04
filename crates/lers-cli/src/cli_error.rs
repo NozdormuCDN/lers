@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lers_core::{CoreError, IssueError};
+use lers_core::{CoreError, IssueError, RenewError};
 use lers_crypto::CryptoError;
 use lers_dns::DnsError;
 use lers_proto::{ChallengeType, ProtoError};
@@ -198,6 +198,55 @@ pub(crate) enum CliError {
         /// Underlying error, which carries the CA's problem document when there is one.
         #[source]
         source: Box<IssueError>,
+    },
+
+    /// A stored certificate's subjects do not fit the challenge options of `lers cert renew`.
+    #[error("certificate `{name}` cannot be renewed with these challenge options")]
+    #[diagnostic(
+        code(lers::renew::challenge),
+        help("renew it on its own with `--name` and the challenge options it needs")
+    )]
+    RenewChallenge {
+        /// Certificate name.
+        name: CertName,
+        /// How the subjects and the options disagree.
+        #[source]
+        source: ChallengeMismatch,
+    },
+
+    /// Renewing a certificate failed.
+    #[error("failed to renew certificate `{name}`")]
+    #[diagnostic(code(lers::renew))]
+    Renew {
+        /// Certificate name.
+        name: CertName,
+        /// Underlying error, which carries the CA's problem document when there is one.
+        #[source]
+        source: Box<RenewError>,
+    },
+
+    /// A stored certificate names no subject that could be requested again.
+    #[error("certificate `{name}` has no subject alternative names to request again")]
+    #[diagnostic(
+        code(lers::renew::subjects),
+        help("issue a replacement with `lers cert issue --force` and the domains it needs")
+    )]
+    NothingToRenew {
+        /// Certificate name.
+        name: CertName,
+    },
+
+    /// Several certificates could not be renewed; each error is reported on its own.
+    #[error("{failed} of {checked} certificates could not be renewed")]
+    #[diagnostic(code(lers::renew::several))]
+    Renewals {
+        /// Number of certificates that could not be renewed.
+        failed: usize,
+        /// Number of certificates checked.
+        checked: usize,
+        /// The errors, most of them about one certificate each.
+        #[related]
+        errors: Vec<CliError>,
     },
 
     /// Connecting to a TLS server failed.
