@@ -11,8 +11,8 @@ use crate::provider_config::{ConfigValue, Table};
 /// Deserializer that reads a provider's `Config` type straight from a
 /// [`ProviderConfig`](crate::ProviderConfig).
 ///
-/// Strings are lent to the visitor, so the only copy of a credential is the one that the `Config`
-/// type keeps. Errors carry the path of the setting they concern.
+/// Strings are lent to the visitor, so deserializing copies a credential only into the `Config`
+/// type. Errors carry the dotted key of the setting they concern.
 #[derive(Clone, Copy)]
 pub(crate) enum ConfigDeserializer<'de> {
     /// The root table.
