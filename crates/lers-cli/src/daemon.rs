@@ -43,7 +43,7 @@ pub(crate) type LoadedConfig = (LersConfig, BTreeMap<String, DynDnsProvider>);
 /// Reads and validates the configuration file, builds its DNS providers and checks the files it
 /// names.
 pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, CliError> {
-    let config = LersConfig::load(path)?;
+    let mut config = LersConfig::load(path)?;
     let dns_providers = config.build_dns_providers(&ProviderRegistry::with_builtin_providers())?;
     config.check_files(path)?;
     Ok((config, dns_providers))
