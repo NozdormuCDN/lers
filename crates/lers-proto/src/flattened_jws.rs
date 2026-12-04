@@ -33,8 +33,8 @@ pub enum JwsAlgorithm {
 /// `kid` cannot be constructed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum HeaderAuth<'header> {
-    /// Embeds the full public key; used only for `newAccount` and for revocation requests signed
-    /// with the certificate private key.
+    /// Embeds the full public key; used only for `newAccount`, for revocation requests signed
+    /// with the certificate private key and for the inner JWS of an account key rollover.
     #[serde(rename = "jwk")]
     Jwk(&'header Jwk),
     /// References a known key by account URL (or by EAB key identifier).
@@ -50,7 +50,8 @@ pub struct ProtectedHeader<'header> {
     /// Key identification, flattened into a top-level `jwk` or `kid` member.
     #[serde(flatten)]
     pub auth: HeaderAuth<'header>,
-    /// Anti-replay nonce; the inner EAB JWS does not carry one.
+    /// Anti-replay nonce; the inner JWS of an External Account Binding or of an account key
+    /// rollover carries none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<&'header ReplayNonce>,
     /// Target URL of the request.
