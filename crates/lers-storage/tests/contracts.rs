@@ -4,10 +4,10 @@
 
 use std::net::IpAddr;
 
-use lers_proto::{AriCertId, SubjectId};
+use lers_proto::{AriCertId, RenewalInfo, SubjectId};
 use lers_storage::{
-    AccountId, AccountStore, CertName, CertStore, CertificateBundle, MemoryStore, StorageError,
-    StoredAccount,
+    AccountId, AccountStore, CertName, CertStore, CertificateBundle, MemoryStore, RenewalFailure,
+    RenewalState, RenewalStateStore, StorageError, StoredAccount,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyIdMethod, KeyPair, SerialNumber,
@@ -193,6 +193,34 @@ fn debug_output_never_contains_private_keys() {
     }
 }
 
+/// A renewal state with every field set.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: all arguments are fixed, valid constants"
+)]
+fn renewal_state() -> RenewalState {
+    let at = |unix| OffsetDateTime::from_unix_timestamp(unix).expect("timestamp must be valid");
+    let renewal_info: RenewalInfo = serde_json::from_str(
+        r#"{"suggestedWindow":{"start":"2026-03-01T00:00:00Z","end":"2026-03-02T00:00:00Z"},
+            "explanationURL":"https://acme.example/docs/ari"}"#,
+    )
+    .expect("renewal info must be valid");
+    let mut state = RenewalState::default();
+    state.serial_hex = Some("01".to_owned());
+    state.entropy = 42;
+    state.renewal_info = Some(renewal_info);
+    state.next_renewal_info_fetch = Some(at(NOT_BEFORE_UNIX + 21_600));
+    state.renewal_info_failures = 1;
+    state.failures = 2;
+    state.retry_at = Some(at(NOT_BEFORE_UNIX + 600));
+    state.retry_at_from_ca = true;
+    state.last_failure = Some(RenewalFailure::new(
+        at(NOT_BEFORE_UNIX),
+        "rate limited".to_owned(),
+    ));
+    state
+}
+
 #[tokio::test]
 async fn memory_store_round_trips() {
     let store = MemoryStore::new();
@@ -231,6 +259,26 @@ async fn memory_store_round_trips() {
         .expect("loading must succeed")
         .expect("certificate must exist");
     assert_eq!(loaded.metadata(), bundle.metadata());
+
+    assert!(
+        store
+            .load_renewal_state(bundle.name())
+            .await
+            .expect("loading must succeed")
+            .is_none()
+    );
+    let state = renewal_state();
+    store
+        .save_renewal_state(bundle.name(), &state)
+        .await
+        .expect("saving the renewal state must succeed");
+    assert_eq!(
+        store
+            .load_renewal_state(bundle.name())
+            .await
+            .expect("loading must succeed"),
+        Some(state)
+    );
 }
 
 #[cfg(unix)]
@@ -241,10 +289,13 @@ mod fs_store {
     use std::path::Path;
     use std::time::SystemTime;
 
-    use lers_storage::{AccountId, AccountStore, CertName, CertStore, FsStore};
+    use lers_storage::{
+        AccountId, AccountStore, CertName, CertStore, FsStore, RenewalState, RenewalStateStore,
+        StorageError,
+    };
     use secrecy::ExposeSecret;
 
-    use super::{NINETY_DAYS, NOT_BEFORE_UNIX, account, bundle};
+    use super::{NINETY_DAYS, NOT_BEFORE_UNIX, account, bundle, renewal_state};
 
     #[expect(
         clippy::expect_used,
@@ -446,6 +497,75 @@ mod fs_store {
                 .expect("loading must succeed")
                 .is_none(),
             "a directory without current must be treated as missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_state_is_kept_privately_beside_the_versions() {
+        let root = tempfile::tempdir().expect("temporary directory must be created");
+        let store = FsStore::new(root.path());
+        let name = CertName::try_new("example.com").expect("name must be valid");
+        assert_eq!(
+            store
+                .load_renewal_state(&name)
+                .await
+                .expect("a missing state must not be an error"),
+            None
+        );
+
+        // A state can exist before the first certificate, for example after a failed issuance.
+        let mut state = renewal_state();
+        store
+            .save_renewal_state(&name, &state)
+            .await
+            .expect("saving the renewal state must succeed");
+        let path = root.path().join("certificates/example.com/renewal.json");
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(
+            store
+                .list_certificates()
+                .await
+                .expect("listing certificates must succeed"),
+            Vec::<CertName>::new(),
+            "a renewal state alone does not make a certificate"
+        );
+
+        store
+            .save_certificate(&bundle("example.com", &[0x01], NOT_BEFORE_UNIX))
+            .await
+            .expect("saving the certificate must succeed");
+        state.failures = 0;
+        store
+            .save_renewal_state(&name, &state)
+            .await
+            .expect("replacing the renewal state must succeed");
+        assert_eq!(
+            entries(&root.path().join("certificates/example.com")),
+            BTreeSet::from(["current", "renewal.json", "versions"].map(str::to_owned)),
+            "no temporary files are left behind"
+        );
+        assert_eq!(
+            store
+                .load_renewal_state(&name)
+                .await
+                .expect("loading must succeed"),
+            Some(state)
+        );
+
+        fs::write(&path, b"{\"failures\": -1}").expect("the state file must be writable");
+        let error = store.load_renewal_state(&name).await;
+        assert!(
+            matches!(&error, Err(StorageError::Corrupted { path: reported, .. }) if *reported == path),
+            "{error:?}"
+        );
+
+        fs::write(&path, b"{}").expect("the state file must be writable");
+        assert_eq!(
+            store
+                .load_renewal_state(&name)
+                .await
+                .expect("missing fields take their defaults"),
+            Some(RenewalState::default())
         );
     }
 }

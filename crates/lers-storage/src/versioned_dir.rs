@@ -185,6 +185,18 @@ pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, StorageError> {
     Ok(buffer)
 }
 
+/// Replaces a single file in `directory` atomically, with its access and modification times set
+/// to `modified`: the contents go to a temporary file first, which is flushed and renamed over the
+/// old file, and then the directory is synced.
+pub(crate) fn replace_file(
+    directory: &Path,
+    file: &StagedFile<'_>,
+    modified: SystemTime,
+) -> Result<(), StorageError> {
+    write_file(directory, file, modified)?;
+    sync_dir(directory)
+}
+
 pub(crate) fn io_error(path: &Path, source: io::Error) -> StorageError {
     StorageError::Io {
         path: path.to_owned(),
