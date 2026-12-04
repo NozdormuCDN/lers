@@ -35,7 +35,7 @@ mod replay_nonce;
 mod revocation;
 mod subject_id;
 
-pub use account::{Account, AccountStatus, NewAccount};
+pub use account::{Account, AccountStatus, KeyChange, NewAccount};
 pub use acme_error_code::AcmeErrorCode;
 pub use ari_cert_id::AriCertId;
 pub use authorization::{Authorization, AuthorizationStatus};

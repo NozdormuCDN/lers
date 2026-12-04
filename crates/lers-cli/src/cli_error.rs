@@ -118,6 +118,20 @@ pub(crate) enum CliError {
         account: AccountId,
     },
 
+    /// Neither key of an interrupted key rollover restores the account.
+    #[error("cannot tell which key account `{account}` has after an interrupted key rollover")]
+    #[diagnostic(
+        code(lers::account::rollover),
+        help("both keys stay saved, and the next command that uses the account tries them again")
+    )]
+    KeyRolloverUnresolved {
+        /// Account name.
+        account: AccountId,
+        /// Why the current key failed to restore the account.
+        #[source]
+        source: Box<CoreError>,
+    },
+
     /// The account already exists.
     #[error("account `{account}` already exists")]
     #[diagnostic(
@@ -331,17 +345,6 @@ pub(crate) enum CliError {
     ConfirmationRequired {
         /// The action, phrased to start the message (for example "revoking the certificate").
         action: &'static str,
-    },
-
-    /// A planned feature that is not implemented yet.
-    #[error("{feature} is not implemented yet")]
-    #[diagnostic(code(lers::not_yet_implemented))]
-    NotYetImplemented {
-        /// Feature name.
-        feature: &'static str,
-        /// What to do until the feature is implemented, if anything.
-        #[help]
-        workaround: Option<&'static str>,
     },
 
     /// Installing the signal handlers failed.

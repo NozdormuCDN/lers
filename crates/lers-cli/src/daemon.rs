@@ -466,10 +466,8 @@ async fn connect_account(
     }
     let client = ca_client(cas, tenant).await?;
     if let Some(saved) = saved {
-        let signer = account_args::account_signer(&saved)?;
-        let client = client
-            .restore_account(signer, saved.account_url.clone())
-            .await?;
+        let (_, client) =
+            account_args::restore_account(&client, store, &tenant.name, saved).await?;
         return Ok((client, false));
     }
     let terms_of_service = tenant.terms_of_service.terms_of_service();
@@ -660,6 +658,7 @@ mod tests {
             account_url: "https://acme-staging-v02.api.letsencrypt.org/acme/acct/1".parse()?,
             contact: Vec::new(),
             private_key_pem: key.to_pkcs8_pem(),
+            pending_private_key_pem: None,
             created_at: OffsetDateTime::now_utc(),
         };
         store

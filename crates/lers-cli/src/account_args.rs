@@ -6,7 +6,7 @@ use lers_core::{AccountBound, AcmeClient, NewAccountOptions, RetryPolicy, Unregi
 use lers_crypto::{AcmeSigner, KeyAlgorithm, PrivateKeyMaterial};
 use lers_proto::base64url;
 use lers_storage::{AccountId, AccountStore, FsStore, StoredAccount};
-use secrecy::SecretSlice;
+use secrecy::{SecretSlice, SecretString};
 use time::OffsetDateTime;
 use url::Url;
 use zeroize::Zeroizing;
@@ -40,31 +40,76 @@ impl AccountArgs {
         trust: &TrustArgs,
     ) -> Result<AcmeClient<AccountBound>, CliError> {
         let stored = self.load(store).await?;
-        connect_stored(&stored, trust).await
+        let (_, client) = connect_stored(store, &self.account, stored, trust).await?;
+        Ok(client)
     }
 }
 
-/// Connects to the CA with a saved account.
+/// Connects to the CA of the saved account `id` and restores the account, as
+/// [`restore_account`] does.
 pub(crate) async fn connect_stored(
-    stored: &StoredAccount,
+    store: &FsStore,
+    id: &AccountId,
+    stored: StoredAccount,
     trust: &TrustArgs,
-) -> Result<AcmeClient<AccountBound>, CliError> {
-    let signer = account_signer(stored)?;
+) -> Result<(StoredAccount, AcmeClient<AccountBound>), CliError> {
     let client = AcmeClient::connect(
         trust.transport()?,
         &stored.directory,
         RetryPolicy::default(),
     )
     .await?;
-    Ok(client
-        .restore_account(signer, stored.account_url.clone())
-        .await?)
+    restore_account(&client, store, id, stored).await
 }
 
-/// Returns the signer of a saved account.
-pub(crate) fn account_signer(stored: &StoredAccount) -> Result<AcmeSigner, CliError> {
+/// Restores the saved account `id` at the CA behind `client`. Returns the account as saved
+/// afterwards and the client bound to it.
+///
+/// After an interrupted key rollover, the saved account has a pending key besides its current
+/// one. The CA knows the account by exactly one key, so the key that restores the account is
+/// saved alone. When neither key does, both stay saved for the next attempt.
+pub(crate) async fn restore_account(
+    client: &AcmeClient<Unregistered>,
+    store: &FsStore,
+    id: &AccountId,
+    mut stored: StoredAccount,
+) -> Result<(StoredAccount, AcmeClient<AccountBound>), CliError> {
+    let url = stored.account_url.clone();
+    let Some(pending) = stored.pending_private_key_pem.take() else {
+        let bound = client
+            .restore_account(account_signer(&stored.private_key_pem)?, url)
+            .await?;
+        return Ok((stored, bound));
+    };
+    let restored = client
+        .restore_account(account_signer(&pending)?, url.clone())
+        .await;
+    let bound = if let Ok(bound) = restored {
+        tracing::info!(account = %id, "an unfinished key rollover took effect; keeping the new key");
+        stored.private_key_pem = pending;
+        bound
+    } else {
+        let bound = client
+            .restore_account(account_signer(&stored.private_key_pem)?, url)
+            .await
+            .map_err(|source| CliError::KeyRolloverUnresolved {
+                account: id.clone(),
+                source: Box::new(source),
+            })?;
+        tracing::info!(
+            account = %id,
+            "an unfinished key rollover did not take effect; keeping the old key"
+        );
+        bound
+    };
+    store.save_account(id, &stored).await?;
+    Ok((stored, bound))
+}
+
+/// Returns the signer of a saved account key.
+pub(crate) fn account_signer(private_key_pem: &SecretString) -> Result<AcmeSigner, CliError> {
     Ok(AcmeSigner::new(PrivateKeyMaterial::from_pkcs8_pem(
-        &stored.private_key_pem,
+        private_key_pem,
     )?)?)
 }
 
@@ -88,6 +133,7 @@ pub(crate) async fn register_account(
         account_url: client.account_url().clone(),
         contact: options.contact.clone(),
         private_key_pem,
+        pending_private_key_pem: None,
         created_at: OffsetDateTime::now_utc(),
     };
     store.save_account(id, &account).await?;

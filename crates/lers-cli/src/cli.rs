@@ -116,6 +116,31 @@ mod tests {
     }
 
     #[test]
+    fn account_update_replaces_or_removes_the_contact_explicitly() {
+        let parse_command = |command: &str| parse(&command.split_whitespace().collect::<Vec<_>>());
+        for command in [
+            "account update -m ops@example.com --email mailto:pki@example.com",
+            "account update --no-email -a corp",
+            "account key-rollover --key-type ec-p384 --ca-bundle ca.pem",
+        ] {
+            let cli = parse_command(command);
+            assert!(cli.is_ok(), "{command}: {cli:?}");
+        }
+        let kinds = [
+            "account update",
+            "account update -m ops@example.com --no-email",
+        ]
+        .map(|command| parse_command(command).err().map(|error| error.kind()));
+        assert_eq!(
+            kinds,
+            [
+                Some(ErrorKind::MissingRequiredArgument),
+                Some(ErrorKind::ArgumentConflict)
+            ]
+        );
+    }
+
+    #[test]
     fn inspect_asks_a_ca_only_about_a_file_or_a_remote_certificate() {
         let parse_command = |command: &str| parse(&command.split_whitespace().collect::<Vec<_>>());
         for command in [

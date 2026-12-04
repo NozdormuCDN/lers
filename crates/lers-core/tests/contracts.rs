@@ -40,6 +40,7 @@ const NEW_NONCE: &str = "https://ca.test/acme/new-nonce";
 const NEW_ACCOUNT: &str = "https://ca.test/acme/new-account";
 const NEW_ORDER: &str = "https://ca.test/acme/new-order";
 const REVOKE_CERT: &str = "https://ca.test/acme/revoke-cert";
+const KEY_CHANGE: &str = "https://ca.test/acme/key-change";
 const RENEWAL_INFO: &str = "https://ca.test/acme/renewal-info/";
 const ACCOUNT_URL: &str = "https://ca.test/acme/acct/1";
 const ORDER_URL: &str = "https://ca.test/acme/order/1";
@@ -240,7 +241,7 @@ fn directory_json(external_account_required: bool) -> Value {
         "newAccount": NEW_ACCOUNT,
         "newOrder": NEW_ORDER,
         "revokeCert": REVOKE_CERT,
-        "keyChange": "https://ca.test/acme/key-change",
+        "keyChange": KEY_CHANGE,
         "renewalInfo": RENEWAL_INFO,
         "meta": { "externalAccountRequired": external_account_required }
     })
@@ -1087,6 +1088,107 @@ async fn revoke_and_deactivate_send_the_expected_payloads() -> TestResult {
     );
     let deactivate = SentJws::decode(&posts[2]).payload_json();
     assert_eq!(deactivate, json!({ "status": "deactivated" }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn key_rollover_nests_a_jws_of_the_new_key_in_one_of_the_old_key() -> TestResult {
+    let transport = ScriptedTransport::default();
+    let client = bound_client(&transport).await?;
+    let old_key = serde_json::to_value(client.signer().jwk())?;
+    transport
+        .expect(
+            Method::POST,
+            KEY_CHANGE,
+            Reply::new(StatusCode::OK)
+                .nonce("nonce-2")
+                .json(&account_json("valid")),
+        )
+        .expect(
+            Method::POST,
+            ACCOUNT_URL,
+            Reply::new(StatusCode::OK)
+                .nonce("nonce-3")
+                .json(&account_json("valid")),
+        );
+    let new_signer = AcmeSigner::generate(KeyAlgorithm::EcP384)?;
+    let new_key = serde_json::to_value(new_signer.jwk())?;
+    let mut client = client.rollover_key(new_signer).await?;
+    assert_eq!(serde_json::to_value(client.signer().jwk())?, new_key);
+    assert_eq!(client.account_url().as_str(), ACCOUNT_URL);
+    client.update_contact(&[]).await?;
+
+    let posts = transport.posts();
+    let outer = SentJws::decode(&posts[1]);
+    assert_eq!(
+        outer.header["alg"], "ES256",
+        "the old key signs the outer JWS"
+    );
+    assert_eq!(outer.header["kid"], ACCOUNT_URL);
+    assert_eq!(outer.header["url"], KEY_CHANGE);
+    let inner = outer.payload_json();
+    let inner_header = base64url::decode(inner["protected"].as_str().ok_or("protected")?)?;
+    let inner_header: Value = serde_json::from_slice(&inner_header)?;
+    assert_eq!(
+        inner_header,
+        json!({ "alg": "ES384", "jwk": new_key, "url": KEY_CHANGE }),
+        "the new key signs the inner JWS, which has the outer URL and no nonce"
+    );
+    let inner_payload = base64url::decode(inner["payload"].as_str().ok_or("payload")?)?;
+    let inner_payload: Value = serde_json::from_slice(&inner_payload)?;
+    assert_eq!(
+        inner_payload,
+        json!({ "account": ACCOUNT_URL, "oldKey": old_key })
+    );
+    let after = SentJws::decode(&posts[2]);
+    assert_eq!(
+        after.header["alg"], "ES384",
+        "later requests use the new key"
+    );
+    assert_eq!(after.header["kid"], ACCOUNT_URL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn contact_updates_replace_the_list_and_the_account_object() -> TestResult {
+    let transport = ScriptedTransport::default();
+    let mut client = bound_client(&transport).await?;
+    transport
+        .expect(
+            Method::POST,
+            ACCOUNT_URL,
+            Reply::new(StatusCode::OK).nonce("nonce-2").json(&json!({
+                "status": "valid",
+                "contact": ["mailto:pki@example.com", "mailto:ops@example.org"]
+            })),
+        )
+        .expect(
+            Method::POST,
+            ACCOUNT_URL,
+            Reply::new(StatusCode::OK)
+                .nonce("nonce-3")
+                .json(&json!({ "status": "valid" })),
+        );
+    let contact = [
+        Url::parse("mailto:pki@example.com")?,
+        Url::parse("mailto:ops@example.org")?,
+    ];
+    let account = client.update_contact(&contact).await?;
+    assert_eq!(account.contact, contact);
+    assert_eq!(client.account().contact, contact);
+    client.update_contact(&[]).await?;
+    assert_eq!(client.account().contact, Vec::<Url>::new());
+
+    let posts = transport.posts();
+    assert_eq!(
+        SentJws::decode(&posts[1]).payload_json(),
+        json!({ "contact": ["mailto:pki@example.com", "mailto:ops@example.org"] })
+    );
+    assert_eq!(
+        SentJws::decode(&posts[2]).payload_json(),
+        json!({ "contact": [] }),
+        "an empty list removes every contact"
+    );
     Ok(())
 }
 

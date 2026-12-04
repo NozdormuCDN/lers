@@ -67,7 +67,9 @@ impl IssueArgs {
         let (mut challenge, solvers) = ChallengeSetup::new(method);
         challenge.start().await?;
         let issue = async {
-            let client = account_args::connect_stored(&account, &self.trust).await?;
+            let (_, client) =
+                account_args::connect_stored(&store, &self.account.account, account, &self.trust)
+                    .await?;
             let mut request = IssueRequest::new(first.clone())
                 .subjects(others.iter().cloned())
                 .key_algorithm(self.key_type.into());

@@ -4,8 +4,9 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use lers_proto::{
     AcmeErrorCode, AriCertId, ChallengeToken, DnsName, Fqdn, Jwk, JwkThumbprint, KeyAuthorization,
-    Order, OrderStatus, ProblemDetails, ProtoError, SubjectId,
+    KeyChange, Order, OrderStatus, ProblemDetails, ProtoError, SubjectId,
 };
+use url::Url;
 
 #[test]
 fn chinese_idn_is_normalized_to_lowercase_punycode() {
@@ -282,6 +283,21 @@ fn jwk_serializes_members_in_rfc7638_order() {
     assert_eq!(
         json, r#"{"e":"AQAB","kty":"RSA","n":"0vw"}"#,
         "members must be emitted compactly in lexicographic order"
+    );
+}
+
+#[test]
+fn key_change_names_the_account_and_its_old_key() {
+    let account = Url::parse("https://ca.example/acct/1").expect("test URL must be valid");
+    let old_key = Jwk::from_rsa_components(&[0xd2, 0xfc], &[0x01, 0x00, 0x01]);
+    let key_change = KeyChange {
+        account: &account,
+        old_key: &old_key,
+    };
+    let json = serde_json::to_string(&key_change).expect("keyChange must serialize");
+    assert_eq!(
+        json,
+        r#"{"account":"https://ca.example/acct/1","oldKey":{"e":"AQAB","kty":"RSA","n":"0vw"}}"#
     );
 }
 

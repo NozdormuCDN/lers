@@ -229,6 +229,49 @@ fn verify(algorithm: KeyAlgorithm, pem: &SecretString, message: &[u8], signature
 }
 
 #[test]
+fn key_change_is_signed_by_the_new_key_without_a_nonce() {
+    let old = AcmeSigner::generate(KeyAlgorithm::EcP256).expect("signer generation must succeed");
+    let account_url = Url::parse("https://ca.example/acme/acct/1").expect("test URL must be valid");
+    let key_change_url =
+        Url::parse("https://ca.example/acme/key-change").expect("test URL must be valid");
+
+    for &algorithm in KeyAlgorithm::all() {
+        let new = AcmeSigner::generate(algorithm).expect("signer generation must succeed");
+        let jws = new
+            .key_change(&key_change_url, &account_url, old.jwk())
+            .expect("signing must succeed");
+
+        let header: serde_json::Value = serde_json::from_slice(
+            &base64url::decode(&jws.protected).expect("protected must be base64url"),
+        )
+        .expect("protected must be JSON");
+        assert_eq!(
+            header,
+            serde_json::json!({
+                "alg": new.jws_algorithm(),
+                "jwk": new.jwk(),
+                "url": key_change_url.as_str(),
+            }),
+            "{algorithm}: the header must carry the new key and the outer URL, and no nonce"
+        );
+        let payload: serde_json::Value = serde_json::from_slice(
+            &base64url::decode(&jws.payload).expect("payload must be base64url"),
+        )
+        .expect("payload must be JSON");
+        assert_eq!(
+            payload,
+            serde_json::json!({ "account": account_url.as_str(), "oldKey": old.jwk() })
+        );
+
+        let signing_input = format!("{}.{}", jws.protected, jws.payload);
+        let signature_bytes =
+            base64url::decode(&jws.signature).expect("signature must be base64url");
+        let pem = new.private_key().to_pkcs8_pem();
+        verify(algorithm, &pem, signing_input.as_bytes(), &signature_bytes);
+    }
+}
+
+#[test]
 fn external_account_binding_is_hs256_over_account_jwk() {
     let signer =
         AcmeSigner::generate(KeyAlgorithm::EcP256).expect("signer generation must succeed");

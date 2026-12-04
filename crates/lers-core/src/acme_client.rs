@@ -64,8 +64,8 @@ pub struct RenewalInfoResponse {
 ///
 /// - `AcmeClient<Unregistered>`: can only read the directory, query ARI and register or restore
 ///   accounts;
-/// - `AcmeClient<AccountBound>`: can also place orders, revoke certificates and deactivate the
-///   account.
+/// - `AcmeClient<AccountBound>`: can also place orders, revoke certificates, update the contact,
+///   roll over the key and deactivate the account.
 ///
 /// One `Unregistered` client can bind any number of accounts, which share the connection pool
 /// and the nonce pool, so it suits multi-tenant use.
@@ -295,6 +295,57 @@ impl<T: HttpTransport> AcmeClient<AccountBound, T> {
         Ok(())
     }
 
+    /// Replaces the account's contact URLs (RFC 8555 §7.3.2); an empty list removes them all.
+    ///
+    /// Returns the account object the CA sends back, which [`account`](Self::account) returns
+    /// from then on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if the CA rejects the update, for example with `invalidContact` or
+    /// `unsupportedContact`.
+    pub async fn update_contact(&mut self, contact: &[Url]) -> Result<&Account, CoreError> {
+        let payload = AccountUpdate {
+            contact: Some(contact),
+            status: None,
+        };
+        let account = self
+            .post_json(&self.state.account_url, &payload)
+            .await?
+            .json("account object")?;
+        self.state.account = account;
+        Ok(&self.state.account)
+    }
+
+    /// Replaces the account key with the key of `new_signer` (RFC 8555 §7.3.5).
+    ///
+    /// The request is signed by the current key and carries a JWS signed by the new key, so the
+    /// holders of both keys agree to the change. The client is consumed because the current key
+    /// stops working once the CA accepts the change; the returned client signs with the new key.
+    /// Orders and authorizations are not affected.
+    ///
+    /// When the CA answers with an error, it keeps the current key. When its answer is lost, for
+    /// example because the connection broke, the CA may have changed the key anyway, so keep the
+    /// new key until restoring the account with one of the keys shows which one the CA accepts.
+    /// To keep using the current key after a failure, clone the client first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if the request fails, for example with HTTP 409 (Conflict) when
+    /// another account already uses the new key.
+    pub async fn rollover_key(self, new_signer: AcmeSigner) -> Result<Self, CoreError> {
+        let key_change = self.directory().key_change.clone();
+        let inner = new_signer.key_change(&key_change, self.account_url(), self.signer().jwk())?;
+        self.post_json(&key_change, &inner).await?;
+        Ok(Self {
+            pipeline: self.pipeline,
+            state: AccountBound {
+                signer: Arc::new(new_signer),
+                ..self.state
+            },
+        })
+    }
+
     /// Deactivates the account (RFC 8555 §7.3.6).
     ///
     /// The client is consumed and cannot be used afterwards.
@@ -304,7 +355,8 @@ impl<T: HttpTransport> AcmeClient<AccountBound, T> {
     /// Returns [`CoreError`] if the CA rejects the request.
     pub async fn deactivate_account(self) -> Result<Account, CoreError> {
         let payload = AccountUpdate {
-            status: AccountStatus::Deactivated,
+            contact: None,
+            status: Some(AccountStatus::Deactivated),
         };
         self.post_json(&self.state.account_url, &payload)
             .await?
@@ -359,8 +411,11 @@ impl<S: ClientState + Debug, T: HttpTransport> Debug for AcmeClient<S, T> {
     }
 }
 
-/// Account update request (RFC 8555 §7.3.6).
+/// Account update request (RFC 8555 §7.3.2, §7.3.6); members left `None` are not sent.
 #[derive(Serialize)]
-struct AccountUpdate {
-    status: AccountStatus,
+struct AccountUpdate<'request> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contact: Option<&'request [Url]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<AccountStatus>,
 }

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::flattened_jws::FlattenedJws;
+use crate::jwk::Jwk;
 
 /// Account status (RFC 8555 §7.1.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,4 +50,15 @@ pub struct NewAccount<'jws> {
     /// External Account Binding (EAB, RFC 8555 §7.3.4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_account_binding: Option<FlattenedJws<'jws>>,
+}
+
+/// `keyChange` object (RFC 8555 §7.3.5): the payload of the inner JWS of an account key
+/// rollover, which the new key signs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyChange<'request> {
+    /// URL of the account, exactly as the CA returned it in the `Location` header.
+    pub account: &'request Url,
+    /// JWK of the current account key.
+    pub old_key: &'request Jwk,
 }

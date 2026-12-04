@@ -10,7 +10,7 @@ use aws_lc_rs::signature::{
 use aws_lc_rs::{digest, hmac};
 use lers_proto::{
     ChallengeToken, Dns01TxtValue, EcCurve, FlattenedJws, HeaderAuth, Jwk, JwkThumbprint,
-    JwsAlgorithm, KeyAuthorization, ProtectedHeader, ReplayNonce, base64url,
+    JwsAlgorithm, KeyAuthorization, KeyChange, ProtectedHeader, ReplayNonce, base64url,
 };
 use secrecy::{ExposeSecret, SecretSlice};
 use url::Url;
@@ -173,6 +173,35 @@ impl AcmeSigner {
             payload: Cow::Owned(payload),
             signature: Cow::Owned(base64url::encode(tag.as_ref())),
         })
+    }
+
+    /// Creates the inner JWS of an account key rollover (RFC 8555 §7.3.5), signed with this key,
+    /// which is to become the account key.
+    ///
+    /// The protected header carries this key as `jwk` and no `nonce`, and its `url` is the
+    /// `keyChange` endpoint, the same as in the outer JWS that the current key signs. The payload
+    /// names the account and its current key, `old_key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the header or the payload cannot be serialized or signing fails.
+    pub fn key_change(
+        &self,
+        key_change_url: &Url,
+        account_url: &Url,
+        old_key: &Jwk,
+    ) -> Result<FlattenedJws<'static>, CryptoError> {
+        let header = ProtectedHeader {
+            alg: self.jws_algorithm(),
+            auth: HeaderAuth::Jwk(&self.jwk),
+            nonce: None,
+            url: key_change_url,
+        };
+        let payload = base64url::encode(serde_json::to_vec(&KeyChange {
+            account: account_url,
+            old_key,
+        })?);
+        Ok(self.sign_header(&header, &payload)?.into_owned())
     }
 
     /// Derives the key authorization from a challenge token.
