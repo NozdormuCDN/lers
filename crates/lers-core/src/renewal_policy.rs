@@ -21,6 +21,10 @@ pub struct RenewalPolicy {
     /// validity period. Defaults to 33.
     pub remaining_percent: u8,
     /// Explicit renewal lead time before expiry; takes precedence over the percentage when set.
+    ///
+    /// A lead time that is not shorter than a certificate's lifetime would make the certificate
+    /// due as soon as it is issued, so the percentage applies to such a certificate instead; see
+    /// [`ignores_renew_before`](Self::ignores_renew_before).
     pub renew_before: Option<Duration>,
     /// Whether to consult ARI.
     pub ari: AriUsage,
@@ -96,10 +100,20 @@ impl RenewalPolicy {
         {
             return schedule(at, now, RenewalReason::AriWindow);
         }
-        let lead = self.renew_before.unwrap_or_else(|| {
-            metadata.lifetime() * i32::from(self.remaining_percent.min(100)) / 100
-        });
+        let lead = match self.renew_before {
+            Some(lead) if !self.ignores_renew_before(metadata) => lead,
+            _ => metadata.lifetime() * i32::from(self.remaining_percent.min(100)) / 100,
+        };
         schedule(metadata.not_after - lead, now, RenewalReason::Threshold)
+    }
+
+    /// Returns whether [`renew_before`](Self::renew_before) is set but not shorter than the
+    /// certificate's lifetime, so that [`decide`](Self::decide) follows
+    /// [`remaining_percent`](Self::remaining_percent) for the certificate instead.
+    #[must_use]
+    pub fn ignores_renew_before(&self, metadata: &CertMetadata) -> bool {
+        self.renew_before
+            .is_some_and(|lead| lead >= metadata.lifetime())
     }
 }
 

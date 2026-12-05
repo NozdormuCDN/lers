@@ -452,6 +452,10 @@ fn describe(event: &RenewalEvent<'_>) -> Option<String> {
         RenewalEvent::PublishFailed { .. } => "publish failed".to_owned(),
         RenewalEvent::StateUnreadable { .. } => "state unreadable".to_owned(),
         RenewalEvent::StateNotSaved { .. } => "state not saved".to_owned(),
+        RenewalEvent::RenewBeforeIgnored {
+            renew_before,
+            lifetime,
+        } => format!("renew before {renew_before} ignored for a lifetime of {lifetime}"),
         RenewalEvent::RenewalInfoFetched { .. } => "renewal info fetched".to_owned(),
         RenewalEvent::RenewalInfoInvalid { .. } => "renewal info invalid".to_owned(),
         RenewalEvent::RenewalInfoFailed { .. } => "renewal info failed".to_owned(),
@@ -936,6 +940,36 @@ async fn invalid_windows_and_ignored_ari_fall_back_to_the_threshold() -> TestRes
         "{checked:?}"
     );
     assert_eq!(ca.renewal_info_requests(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lead_times_not_shorter_than_the_lifetime_give_way_to_the_percentage() -> TestResult {
+    let ca = MockCa::new(future_window())?;
+    let policy = RenewalPolicy {
+        renew_before: Some(Duration::days(365)),
+        ari: AriUsage::Ignore,
+        ..RenewalPolicy::default()
+    };
+    let mut harness = Harness::new(ca, policy).await?;
+    harness.check().await;
+    harness.events.take();
+
+    // The lead time would make the new certificate due at once; the percentage applies instead.
+    let checked = harness.check().await;
+    let metadata = harness.stored().await?.metadata().clone();
+    let CheckOutcome::Scheduled { at, reason } = checked.outcome else {
+        panic!("the certificate should not be due: {checked:?}");
+    };
+    assert_eq!(reason, RenewalReason::Threshold);
+    assert_eq!(at, metadata.not_after - metadata.lifetime() * 33 / 100);
+    assert_eq!(
+        harness.events.take(),
+        [format!(
+            "renew before 365d ignored for a lifetime of {}",
+            metadata.lifetime()
+        )]
+    );
     Ok(())
 }
 
