@@ -93,10 +93,13 @@ api_token = "replace-me"
 # timeout of one API request (default 30).
 
 # Programs to run after a certificate was issued or renewed, for example to reload the web server
-# that uses it. A hook runs as <command> <args...> in an empty environment that holds only PATH,
-# the variables declared in `env` and these: LERS_TENANT, LERS_CERT_NAME, LERS_CERT_DIR,
-# LERS_FULLCHAIN_PATH, LERS_PRIVKEY_PATH, LERS_SUBJECTS (separated by spaces), LERS_SERIAL and
-# LERS_NOT_AFTER (RFC 3339). A failure is logged; the new certificate stays in use.
+# that uses it; with the mtc feature, also after an optional alternate chain of a certificate, such
+# as the landmark-relative form of a Merkle Tree Certificate, was downloaded and saved with it. A
+# hook runs as <command> <args...> in an empty environment that holds only PATH, the variables
+# declared in `env` and these: LERS_TENANT, LERS_CERT_NAME, LERS_CERT_DIR, LERS_FULLCHAIN_PATH,
+# LERS_PRIVKEY_PATH, LERS_SUBJECTS (separated by spaces), LERS_SERIAL, LERS_NOT_AFTER (RFC 3339)
+# and, with the mtc feature, LERS_CREDENTIALS_PATH if the certificate has a PEM credential list of
+# all its certification paths. A failure is logged; the new certificate stays in use.
 [[deploy_hook]]
 name = "reload-nginx"
 command = "/bin/sh"

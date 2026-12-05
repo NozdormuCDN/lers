@@ -1,5 +1,6 @@
-//! Timing rules of [`Renewer`](crate::Renewer): how often to fetch ARI (RFC 9773 §4.3) and how
-//! long to wait after failed renewal attempts.
+//! Timing rules of [`Renewer`](crate::Renewer): how often to fetch ARI (RFC 9773 §4.3), how
+//! long to wait after failed renewal attempts and, with the `mtc` feature, when to ask again for
+//! an optional alternate chain.
 
 use std::time::Duration;
 
@@ -24,6 +25,10 @@ const TEMPORARY_RENEWAL_INFO_RETRIES: u32 = 4;
 pub(crate) const FIRST_FAILURE_BACKOFF: Duration = Duration::from_mins(5);
 /// Longest delay between two failed renewal attempts.
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_hours(6);
+/// Interval before asking again for an optional alternate chain that the CA does not have ready,
+/// when it sends no `Retry-After`.
+#[cfg(feature = "mtc")]
+const DEFAULT_ALTERNATE_INTERVAL: Duration = Duration::from_mins(15);
 
 /// Returns how long to wait before fetching ARI again after a usable response: as long as the
 /// CA's `Retry-After` says, kept between one minute and one day, or six hours without it.
@@ -73,6 +78,25 @@ pub(crate) fn failure_backoff(failures: u32, entropy: u64) -> Duration {
         .unwrap_or(u64::MAX)
         .max(1);
     delay + Duration::from_millis(entropy % spread)
+}
+
+/// Returns how long to wait before asking again for an optional alternate chain that the CA does
+/// not have ready yet (draft-ietf-plants-merkle-tree-certs-09 §9.1): as long as the CA's
+/// `Retry-After` says, kept within the bounds of ARI polling, between one minute and one day, or
+/// 15 minutes without it.
+#[cfg(feature = "mtc")]
+pub(crate) fn alternate_interval(retry_after: Option<RetryAfter>, now: OffsetDateTime) -> Duration {
+    retry_after.map_or(DEFAULT_ALTERNATE_INTERVAL, |retry_after| {
+        clamp_renewal_info_interval(retry_after.delay_from(now))
+    })
+}
+
+/// Returns how long to wait before downloading an optional alternate chain again after the
+/// `failures`-th consecutive failure. A download fails in the same ways as an ARI fetch, so it
+/// backs off in the same way; see [`renewal_info_retry`].
+#[cfg(feature = "mtc")]
+pub(crate) fn alternate_retry(error: &CoreError, failures: u32, now: OffsetDateTime) -> Duration {
+    renewal_info_retry(error, failures, now)
 }
 
 fn clamp_renewal_info_interval(delay: Duration) -> Duration {
@@ -155,6 +179,24 @@ mod tests {
         assert_eq!(
             renewal_info_retry(&acme_error(503, slow_down), 1, now),
             2 * HOUR
+        );
+    }
+
+    #[cfg(feature = "mtc")]
+    #[test]
+    fn pending_alternates_follow_retry_after_within_limits() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let delay = |seconds| Some(RetryAfter::Delay(Duration::from_secs(seconds)));
+        assert_eq!(alternate_interval(delay(3600), now), HOUR);
+        assert_eq!(alternate_interval(delay(0), now), MINUTE);
+        assert_eq!(alternate_interval(delay(3 * 86_400), now), 24 * HOUR);
+        assert_eq!(alternate_interval(None, now), 15 * MINUTE);
+        let timeout = CoreError::Http(HttpError::Transport("timed out".into()));
+        assert_eq!(alternate_retry(&timeout, 2, now), 2 * MINUTE);
+        assert_eq!(
+            alternate_retry(&acme_error(404, None), 1, now),
+            6 * HOUR,
+            "the CA does not know the chain"
         );
     }
 

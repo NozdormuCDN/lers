@@ -313,7 +313,7 @@ mod fs_store {
         clippy::expect_used,
         reason = "test helper: the path comes from a file this test just wrote"
     )]
-    fn mode_of(path: &Path) -> u32 {
+    pub(super) fn mode_of(path: &Path) -> u32 {
         fs::metadata(path)
             .expect("file must exist")
             .permissions()
@@ -325,7 +325,7 @@ mod fs_store {
         clippy::expect_used,
         reason = "test helper: the path comes from a directory this test just wrote"
     )]
-    fn entries(path: &Path) -> BTreeSet<String> {
+    pub(super) fn entries(path: &Path) -> BTreeSet<String> {
         fs::read_dir(path)
             .expect("directory must exist")
             .map(|entry| {
@@ -640,5 +640,342 @@ mod fs_store {
                 .expect("missing fields take their defaults"),
             Some(RenewalState::default())
         );
+    }
+}
+
+/// Certificate properties and optional alternate chains of Merkle Tree Certificates.
+#[cfg(feature = "mtc")]
+mod merkle_tree_certificates {
+    use lers_proto::{CertificatePropertyList, PemCredentialList};
+    use lers_storage::{
+        AlternateDownload, CertStore, CertificateBundle, MemoryStore, RenewalState,
+        RenewalStateStore, StorageError,
+    };
+    use time::OffsetDateTime;
+    use url::Url;
+
+    use super::{NOT_BEFORE_UNIX, bundle, issue};
+
+    /// Trust anchor ID 32473.100, the ID of a Merkle Tree CA, in binary.
+    const CA_ID: &[u8] = &[0x81, 0xfd, 0x59, 0x64];
+    /// Trust anchor ID 32473.100.1.8.42 of landmark 42 of log 8, in binary.
+    const LANDMARK_ID: &[u8] = &[0x81, 0xfd, 0x59, 0x64, 0x01, 0x08, 0x2a];
+
+    /// Returns a certificate property list with only a `trust_anchor_id` property.
+    #[expect(
+        clippy::expect_used,
+        reason = "test helper: all arguments are fixed, valid constants"
+    )]
+    fn properties(trust_anchor_id: &[u8]) -> CertificatePropertyList {
+        let length = u16::try_from(trust_anchor_id.len()).expect("the ID is short");
+        let mut list = (length + 4).to_be_bytes().to_vec();
+        list.extend([0, 0]);
+        list.extend(length.to_be_bytes());
+        list.extend_from_slice(trust_anchor_id);
+        CertificatePropertyList::from_bytes(&list).expect("the list is well formed")
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "test helper: all arguments are fixed, valid constants"
+    )]
+    fn url(path: &str) -> Url {
+        Url::parse("https://acme.example/cert/7/")
+            .and_then(|base| base.join(path))
+            .expect("URL must be valid")
+    }
+
+    /// Returns the standalone certificate of a Merkle Tree CA with two optional alternate chains,
+    /// the landmark-relative certificate downloaded and another chain not downloaded yet.
+    #[expect(
+        clippy::expect_used,
+        reason = "test helper: all arguments are fixed, valid constants"
+    )]
+    fn standalone() -> (CertificateBundle, String) {
+        let (landmark_relative, _) = issue(&["example.com"], &[0x02], NOT_BEFORE_UNIX);
+        let mut bundle = bundle("example.com", &[0x01], NOT_BEFORE_UNIX)
+            .with_properties(Some(properties(CA_ID)))
+            .with_optional_alternates([url("other"), url("landmark"), url("other")]);
+        bundle
+            .set_alternate_chain(
+                &url("landmark"),
+                &landmark_relative,
+                Some(properties(LANDMARK_ID)),
+            )
+            .expect("the chain must be stored");
+        (bundle, landmark_relative)
+    }
+
+    #[tokio::test]
+    async fn bundles_keep_properties_and_optional_alternates() {
+        let (mut bundle, landmark_relative) = standalone();
+        assert_eq!(bundle.properties(), Some(&properties(CA_ID)));
+        let alternates = bundle.optional_alternates();
+        assert_eq!(
+            alternates
+                .iter()
+                .map(|alternate| alternate.url().as_str())
+                .collect::<Vec<_>>(),
+            [
+                "https://acme.example/cert/7/other",
+                "https://acme.example/cert/7/landmark"
+            ],
+            "a URL linked twice counts once"
+        );
+        assert!(alternates[0].path().is_none(), "{alternates:?}");
+        let path = alternates[1].path().expect("the chain is downloaded");
+        assert_eq!(path.chain_pem(), landmark_relative);
+        assert_eq!(path.properties(), &properties(LANDMARK_ID));
+
+        let list = bundle
+            .credential_list()
+            .expect("the chain is valid")
+            .expect("the bundle has properties");
+        let paths = list.paths();
+        assert_eq!(
+            paths.len(),
+            2,
+            "the chain, then the downloaded alternate chain"
+        );
+        assert_eq!(paths[0].chain_pem(), bundle.chain_pem());
+        assert_eq!(paths[0].properties(), &properties(CA_ID));
+        assert_eq!(&paths[1], path);
+
+        let unknown = bundle.set_alternate_chain(&url("unknown"), &landmark_relative, None);
+        assert!(
+            matches!(&unknown, Err(StorageError::InvalidCertificate { reason }) if reason.contains("unknown")),
+            "{unknown:?}"
+        );
+        let garbage = bundle.set_alternate_chain(&url("other"), "not a certificate", None);
+        assert!(
+            matches!(garbage, Err(StorageError::InvalidCertificate { .. })),
+            "{garbage:?}"
+        );
+        assert!(bundle.optional_alternates()[0].path().is_none());
+
+        let store = MemoryStore::new();
+        store
+            .save_certificate(&bundle)
+            .await
+            .expect("saving the certificate must succeed");
+        let loaded = store
+            .load_certificate(bundle.name())
+            .await
+            .expect("loading must succeed")
+            .expect("certificate must exist");
+        assert_eq!(loaded.properties(), bundle.properties());
+        assert_eq!(loaded.optional_alternates(), bundle.optional_alternates());
+
+        let plain = super::bundle("example.org", &[0x03], NOT_BEFORE_UNIX)
+            .with_properties(Some(CertificatePropertyList::default()));
+        assert_eq!(plain.properties(), None, "an empty list counts as none");
+        assert_eq!(plain.credential_list().expect("the chain is valid"), None);
+    }
+
+    #[tokio::test]
+    async fn renewal_states_keep_alternate_downloads() {
+        let store = MemoryStore::new();
+        let name = bundle("example.com", &[0x01], NOT_BEFORE_UNIX)
+            .name()
+            .clone();
+        let next_attempt = OffsetDateTime::from_unix_timestamp(NOT_BEFORE_UNIX + 3600)
+            .expect("timestamp must be valid");
+        let mut state = RenewalState::default();
+        state.alternate_downloads = vec![AlternateDownload::new(url("landmark"), next_attempt, 2)];
+        store
+            .save_renewal_state(&name, &state)
+            .await
+            .expect("saving the renewal state must succeed");
+        assert_eq!(
+            store
+                .load_renewal_state(&name)
+                .await
+                .expect("loading must succeed"),
+            Some(state.clone())
+        );
+        let json = serde_json::to_value(&state).expect("the state serializes");
+        assert_eq!(
+            json["alternate_downloads"],
+            serde_json::json!([{
+                "url": "https://acme.example/cert/7/landmark",
+                "next_attempt": "2026-01-01T01:00:00Z",
+                "failures": 2,
+            }])
+        );
+        let json = serde_json::to_value(RenewalState::default()).expect("the state serializes");
+        assert!(json.get("alternate_downloads").is_none(), "{json}");
+    }
+
+    #[cfg(unix)]
+    mod fs_store {
+        use std::collections::BTreeSet;
+        use std::fs;
+        use std::path::Path;
+
+        use lers_storage::{CertStore, FsStore, StorageError};
+        use serde_json::{Value, json};
+
+        use super::super::fs_store::{entries, mode_of};
+        use super::{CA_ID, LANDMARK_ID, PemCredentialList, properties, standalone};
+
+        #[expect(
+            clippy::expect_used,
+            reason = "test helper: the file comes from a store this test just wrote"
+        )]
+        fn read_json(path: &Path) -> Value {
+            serde_json::from_slice(&fs::read(path).expect("the file must be readable"))
+                .expect("the file must be JSON")
+        }
+
+        #[tokio::test]
+        async fn a_credential_list_is_saved_beside_the_chain() {
+            let root = tempfile::tempdir().expect("temporary directory must be created");
+            let store = FsStore::new(root.path());
+            let (bundle, landmark_relative) = standalone();
+            store
+                .save_certificate(&bundle)
+                .await
+                .expect("saving the certificate must succeed");
+
+            let name = bundle.name();
+            let version = store.certificate_path(name);
+            assert_eq!(
+                entries(&version),
+                BTreeSet::from(
+                    [
+                        "alternates.json",
+                        "credentials.pem",
+                        "fullchain.pem",
+                        "privkey.pem"
+                    ]
+                    .map(str::to_owned)
+                )
+            );
+            let credentials = store.credentials_path(name);
+            assert_eq!(credentials, version.join("credentials.pem"));
+            assert_eq!(mode_of(&credentials), 0o644);
+            assert_eq!(mode_of(&version.join("alternates.json")), 0o644);
+            assert_eq!(
+                fs::read_to_string(store.chain_path(name)).expect("the chain must be readable"),
+                bundle.chain_pem(),
+                "fullchain.pem keeps the chain without properties"
+            );
+            let list = PemCredentialList::from_pem(
+                &fs::read_to_string(&credentials).expect("the list must be readable"),
+            )
+            .expect("the list must parse");
+            let paths = list.paths();
+            assert_eq!(paths.len(), 2);
+            assert_eq!(paths[0].chain_pem(), bundle.chain_pem());
+            assert_eq!(paths[0].properties(), &properties(CA_ID));
+            assert_eq!(paths[1].chain_pem(), landmark_relative);
+            assert_eq!(paths[1].properties(), &properties(LANDMARK_ID));
+            assert_eq!(
+                read_json(&version.join("alternates.json")),
+                json!({
+                    "optional_alternates": [
+                        { "url": "https://acme.example/cert/7/other", "downloaded": false },
+                        { "url": "https://acme.example/cert/7/landmark", "downloaded": true },
+                    ]
+                })
+            );
+
+            let loaded = store
+                .load_certificate(name)
+                .await
+                .expect("loading must succeed")
+                .expect("certificate must exist");
+            assert_eq!(loaded.properties(), bundle.properties());
+            assert_eq!(loaded.optional_alternates(), bundle.optional_alternates());
+
+            // A certificate without properties or optional alternate chains needs neither file.
+            store
+                .save_certificate(&super::super::bundle(
+                    "example.com",
+                    &[0x05],
+                    super::NOT_BEFORE_UNIX,
+                ))
+                .await
+                .expect("saving the certificate must succeed");
+            assert_eq!(
+                entries(&store.certificate_path(name)),
+                BTreeSet::from(["fullchain.pem", "privkey.pem"].map(str::to_owned))
+            );
+            let loaded = store
+                .load_certificate(name)
+                .await
+                .expect("loading must succeed")
+                .expect("certificate must exist");
+            assert_eq!(loaded.properties(), None);
+            assert!(loaded.optional_alternates().is_empty(), "{loaded:?}");
+        }
+
+        #[tokio::test]
+        async fn inconsistent_files_are_corrupted() {
+            let root = tempfile::tempdir().expect("temporary directory must be created");
+            let store = FsStore::new(root.path());
+            let (bundle, landmark_relative) = standalone();
+            store
+                .save_certificate(&bundle)
+                .await
+                .expect("saving the certificate must succeed");
+            let version = store.certificate_path(bundle.name());
+            let credentials = version.join("credentials.pem");
+            let alternates = version.join("alternates.json");
+            let original = fs::read(&credentials).expect("the list must be readable");
+            let mark = |other: bool, landmark: bool| {
+                json!({
+                    "optional_alternates": [
+                        { "url": "https://acme.example/cert/7/other", "downloaded": other },
+                        { "url": "https://acme.example/cert/7/landmark", "downloaded": landmark },
+                    ]
+                })
+                .to_string()
+            };
+
+            let cases: [(&Path, Vec<u8>, &Path, &str); 4] = [
+                (&alternates, mark(false, false).into_bytes(), &credentials, "more paths"),
+                (&alternates, mark(true, true).into_bytes(), &credentials, "lacks"),
+                (&alternates, b"[".to_vec(), &alternates, "EOF"),
+                (
+                    &credentials,
+                    format!("-----BEGIN CERTIFICATE PROPERTIES-----\nAAA=\n-----END CERTIFICATE PROPERTIES-----\n{landmark_relative}")
+                        .into_bytes(),
+                    &credentials,
+                    "fullchain.pem",
+                ),
+            ];
+            for (tampered, contents, reported, reason) in cases {
+                let saved = fs::read(tampered).expect("the file must be readable");
+                fs::write(tampered, contents).expect("the file must be writable");
+                let error = store.load_certificate(bundle.name()).await;
+                assert!(
+                    matches!(
+                        &error,
+                        Err(StorageError::Corrupted { path, reason: message })
+                            if path.file_name() == reported.file_name()
+                                && message.contains(reason)
+                    ),
+                    "{reason}: {error:?}"
+                );
+                fs::write(tampered, saved).expect("the file must be writable");
+            }
+
+            fs::remove_file(&credentials).expect("the list must be removable");
+            let error = store.load_certificate(bundle.name()).await;
+            assert!(
+                matches!(
+                    &error,
+                    Err(StorageError::Corrupted { path, .. })
+                        if path.file_name() == alternates.file_name()
+                ),
+                "{error:?}"
+            );
+            fs::write(&credentials, original).expect("the list must be writable");
+            store
+                .load_certificate(bundle.name())
+                .await
+                .expect("the restored files are consistent");
+        }
     }
 }

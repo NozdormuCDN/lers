@@ -12,6 +12,8 @@ use crate::challenge_args::ChallengeArgs;
 use crate::challenge_setup::ChallengeSetup;
 use crate::cli_error::CliError;
 use crate::key_type::KeyType;
+#[cfg(feature = "mtc")]
+use crate::mtc_report;
 use crate::renewal_log;
 use crate::report;
 use crate::storage_args::StorageArgs;
@@ -118,6 +120,8 @@ impl IssueArgs {
             "  Saved to       {}",
             store.certificate_path(&name).display()
         )?;
+        #[cfg(feature = "mtc")]
+        mtc_report::bundle(out, &bundle, &store.credentials_path(&name))?;
         Ok(())
     }
 }

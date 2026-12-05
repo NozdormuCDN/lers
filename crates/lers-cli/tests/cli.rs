@@ -629,3 +629,262 @@ fn destructive_commands_require_confirmation() -> TestResult {
     }
     Ok(())
 }
+
+/// Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs-09).
+#[cfg(feature = "mtc")]
+mod merkle_tree_certificates {
+    use lers_proto::{CertificatePath, CertificatePropertyList};
+    use rcgen::PublicKeyData;
+
+    use super::*;
+
+    /// Trust anchor ID 32473.100, the CA ID, in binary.
+    const CA_ID: &[u8] = &[0x81, 0xfd, 0x59, 0x64];
+    /// Trust anchor ID 32473.100.1.8.42 of landmark 42 of log 8 (§8.2), in binary.
+    const LANDMARK_ID: &[u8] = &[0x81, 0xfd, 0x59, 0x64, 0x01, 0x08, 0x2a];
+    /// Cosigner ID 32473.100.0.8, the log ID of log 8 (§5.2), in binary.
+    const LOG_ID: &[u8] = &[0x81, 0xfd, 0x59, 0x64, 0x00, 0x08];
+    /// Trust anchor ID pattern 32473.100.2.{0-}.{0-} of the landmark groups that contain the
+    /// standalone certificates (§8.2.1).
+    const STANDALONE_GROUP: &[u8] = &[
+        0x81, 0xfd, 0x59, 0x81, 0xfd, 0x59, 0x64, 0x64, 0x02, 0x02, 0x00, 0x80, 0x00, 0x80,
+    ];
+    /// Trust anchor ID pattern 32473.100.2.8.{42-} of the landmark groups that contain landmark
+    /// 42 of log 8.
+    const LANDMARK_GROUP: &[u8] = &[
+        0x81, 0xfd, 0x59, 0x81, 0xfd, 0x59, 0x64, 0x64, 0x02, 0x02, 0x08, 0x08, 0x2a, 0x80,
+    ];
+    /// DER contents of the serial number of entry 1234 of log 8, (8 << 48) | 1234 (§6.2).
+    const SERIAL: &[u8] = &[0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0xd2];
+    /// `id-alg-mtcProof` (1.3.6.1.5.5.7.6.67).
+    const ID_ALG_MTC_PROOF: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x43];
+    /// `id-rdna-trustAnchorID` (1.3.6.1.5.5.7.25.3).
+    const ID_RDNA_TRUST_ANCHOR_ID: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x03];
+    /// `id-ce-subjectAltName` (2.5.29.17).
+    const ID_CE_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+
+    // DER tags (X.690).
+    const BOOLEAN: u8 = 0x01;
+    const INTEGER: u8 = 0x02;
+    const BIT_STRING: u8 = 0x03;
+    const OCTET_STRING: u8 = 0x04;
+    const OBJECT_IDENTIFIER: u8 = 0x06;
+    const RELATIVE_OID: u8 = 0x0d;
+    const UTC_TIME: u8 = 0x17;
+    const SEQUENCE: u8 = 0x30;
+    const SET: u8 = 0x31;
+    /// `[2] IMPLICIT`: the `dNSName` choice of `GeneralName`.
+    const DNS_NAME: u8 = 0x82;
+    /// `[0] EXPLICIT`: the version of a `TBSCertificate`.
+    const VERSION: u8 = 0xa0;
+    /// `[3] EXPLICIT`: the extensions of a `TBSCertificate`.
+    const EXTENSIONS: u8 = 0xa3;
+
+    #[tokio::test]
+    async fn inspect_describes_both_forms() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = FsStore::new(dir.path());
+        let key = KeyPair::generate()?;
+        let spki = key.subject_public_key_info();
+        let standalone = path(
+            properties(CA_ID, STANDALONE_GROUP)?,
+            mtc_certificate(&spki, &proof(&[(LOG_ID, b"log signature")])?)?,
+        )?;
+        let landmark_relative = path(
+            properties(LANDMARK_ID, LANDMARK_GROUP)?,
+            mtc_certificate(&spki, &proof(&[])?)?,
+        )?;
+        let name = CertName::try_new("example.com")?;
+        let landmark_url = Url::parse("https://ca.test/cert/1/landmark")?;
+        let mut bundle = CertificateBundle::try_new(
+            name.clone(),
+            standalone.chain_pem(),
+            SecretString::from(key.serialize_pem()),
+        )?
+        .with_properties(Some(standalone.properties().clone()))
+        .with_optional_alternates([
+            landmark_url.clone(),
+            Url::parse("https://ca.test/cert/1/other")?,
+        ]);
+        bundle.set_alternate_chain(
+            &landmark_url,
+            &landmark_relative.chain_pem(),
+            Some(landmark_relative.properties().clone()),
+        )?;
+        store.save_certificate(&bundle).await?;
+
+        let storage = path_str(dir.path())?;
+        let run = lers(&["cert", "inspect", "-n", "example.com", "--storage", storage]);
+        assert!(run.success, "{}", run.stderr);
+        let lines: Vec<&str> = run
+            .stdout
+            .lines()
+            .skip_while(|line| !line.starts_with("  MTC"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "  MTC CA         32473.100".to_owned(),
+                "  MTC log entry  index 1234 of log 8".to_owned(),
+                "  MTC subtree    [1024, 2048)".to_owned(),
+                "  MTC cosigners  32473.100.0.8".to_owned(),
+                "  Trust anchor   32473.100 (standalone)".to_owned(),
+                "  Anchor groups  32473.100.2.{0-}.{0-}".to_owned(),
+                "  Alternate      https://ca.test/cert/1/landmark: downloaded, trust anchor \
+                 32473.100.1.8.42 (landmark 42 of log 8)"
+                    .to_owned(),
+                "  Alternate      https://ca.test/cert/1/other: not downloaded yet".to_owned(),
+                format!(
+                    "  Credentials    {}",
+                    store.credentials_path(&name).display()
+                ),
+            ],
+            "{}",
+            run.stdout
+        );
+
+        // A chain file shows the leaf alone. The landmark-relative certificate needs no
+        // cosignatures.
+        let file = dir.path().join("landmark-relative.pem");
+        fs::write(&file, landmark_relative.chain_pem())?;
+        let run = lers(&["cert", "inspect", "--file", path_str(&file)?]);
+        assert!(run.success, "{}", run.stderr);
+        assert!(
+            run.stdout.contains("  MTC cosigners  -\n"),
+            "{}",
+            run.stdout
+        );
+        assert!(!run.stdout.contains("Trust anchor"), "{}", run.stdout);
+
+        // A malformed proof does not hide the rest of the certificate.
+        let malformed = path(
+            CertificatePropertyList::default(),
+            mtc_certificate(&spki, b"placeholder")?,
+        )?;
+        fs::write(&file, malformed.chain_pem())?;
+        let run = lers(&["cert", "inspect", "--file", path_str(&file)?]);
+        assert!(run.success, "{}", run.stderr);
+        for expected in [
+            "  MTC log entry  index 1234 of log 8",
+            "  MTC proof      invalid Merkle Tree Certificate proof: the extensions are truncated",
+        ] {
+            assert!(
+                run.stdout.lines().any(|line| line == expected),
+                "{expected}: {}",
+                run.stdout
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns a certification path of one certificate.
+    fn path(
+        properties: CertificatePropertyList,
+        certificate: Vec<u8>,
+    ) -> Result<CertificatePath, Box<dyn Error>> {
+        Ok(CertificatePath::new(properties, vec![certificate])?)
+    }
+
+    /// Encodes a certificate property list (draft-ietf-tls-trust-anchor-ids-08 §7) with a
+    /// `trust_anchor_id` property and a `trust_anchor_groups` property of one pattern.
+    fn properties(
+        trust_anchor_id: &[u8],
+        group: &[u8],
+    ) -> Result<CertificatePropertyList, Box<dyn Error>> {
+        let mut groups = u16::try_from(group.len() + 1)?.to_be_bytes().to_vec();
+        groups.push(u8::try_from(group.len())?);
+        groups.extend_from_slice(group);
+        let mut properties = Vec::new();
+        for (property_type, data) in [(0_u16, trust_anchor_id), (1, groups.as_slice())] {
+            properties.extend(property_type.to_be_bytes());
+            properties.extend(u16::try_from(data.len())?.to_be_bytes());
+            properties.extend_from_slice(data);
+        }
+        let mut list = u16::try_from(properties.len())?.to_be_bytes().to_vec();
+        list.extend(properties);
+        Ok(CertificatePropertyList::from_bytes(&list)?)
+    }
+
+    /// Encodes an `MTCProof` (§6.2) of the subtree [1024, 2048), with an inclusion proof of two
+    /// hashes and `cosignatures`.
+    fn proof(cosignatures: &[(&[u8], &[u8])]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut signatures = Vec::new();
+        for (cosigner_id, signature) in cosignatures {
+            signatures.push(u8::try_from(cosigner_id.len())?);
+            signatures.extend_from_slice(cosigner_id);
+            signatures.extend(u16::try_from(signature.len())?.to_be_bytes());
+            signatures.extend_from_slice(signature);
+        }
+        let inclusion_proof = [0x11; 64];
+        // No extensions.
+        let mut proof = vec![0, 0];
+        proof.extend(&1024_u64.to_be_bytes()[2..]);
+        proof.extend(&2048_u64.to_be_bytes()[2..]);
+        proof.extend(u16::try_from(inclusion_proof.len())?.to_be_bytes());
+        proof.extend(inclusion_proof);
+        proof.extend(&u32::try_from(signatures.len())?.to_be_bytes()[1..]);
+        proof.extend(signatures);
+        Ok(proof)
+    }
+
+    /// Encodes a Merkle Tree Certificate (§6.2) for example.com of entry 1234 of log 8 of the CA
+    /// 32473.100, with `proof` as its signature value.
+    fn mtc_certificate(spki: &[u8], proof: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let algorithm = tlv(SEQUENCE, &tlv(OBJECT_IDENTIFIER, ID_ALG_MTC_PROOF)?)?;
+        let attribute = [
+            tlv(OBJECT_IDENTIFIER, ID_RDNA_TRUST_ANCHOR_ID)?,
+            tlv(RELATIVE_OID, CA_ID)?,
+        ]
+        .concat();
+        let validity = [
+            tlv(UTC_TIME, b"260101000000Z")?,
+            tlv(UTC_TIME, b"491231235959Z")?,
+        ]
+        .concat();
+        let names = tlv(SEQUENCE, &tlv(DNS_NAME, b"example.com")?)?;
+        let extension = [
+            tlv(OBJECT_IDENTIFIER, ID_CE_SUBJECT_ALT_NAME)?,
+            tlv(BOOLEAN, &[0xff])?,
+            tlv(OCTET_STRING, &names)?,
+        ]
+        .concat();
+        let tbs = [
+            tlv(VERSION, &tlv(INTEGER, &[2])?)?,
+            tlv(INTEGER, SERIAL)?,
+            algorithm.clone(),
+            tlv(SEQUENCE, &tlv(SET, &tlv(SEQUENCE, &attribute)?)?)?,
+            tlv(SEQUENCE, &validity)?,
+            tlv(SEQUENCE, &[])?,
+            spki.to_vec(),
+            tlv(EXTENSIONS, &tlv(SEQUENCE, &tlv(SEQUENCE, &extension)?)?)?,
+        ]
+        .concat();
+        // The signature value is a BIT STRING without unused bits.
+        let signature = [[0].as_slice(), proof].concat();
+        tlv(
+            SEQUENCE,
+            &[
+                tlv(SEQUENCE, &tbs)?,
+                algorithm,
+                tlv(BIT_STRING, &signature)?,
+            ]
+            .concat(),
+        )
+    }
+
+    /// Encodes a DER value of up to 65535 bytes.
+    fn tlv(tag: u8, contents: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let len = u16::try_from(contents.len())?;
+        let mut encoded = vec![tag];
+        match u8::try_from(len) {
+            Ok(short @ 0..=0x7f) => encoded.push(short),
+            Ok(long) => encoded.extend([0x81, long]),
+            Err(_) => {
+                encoded.push(0x82);
+                encoded.extend(len.to_be_bytes());
+            }
+        }
+        encoded.extend_from_slice(contents);
+        Ok(encoded)
+    }
+}

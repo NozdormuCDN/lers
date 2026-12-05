@@ -3,11 +3,15 @@ use std::time::Duration;
 
 use lers_http::HttpTransport;
 use lers_proto::AriCertId;
+#[cfg(feature = "mtc")]
+use lers_storage::AlternateDownload;
 use lers_storage::{
     CertMetadata, CertName, CertStore, CertificateBundle, RenewalFailure, RenewalState,
     RenewalStateStore,
 };
 use time::OffsetDateTime;
+#[cfg(feature = "mtc")]
+use url::Url;
 
 use crate::acme_client::AcmeClient;
 use crate::certificate_spec::CertificateSpec;
@@ -15,6 +19,8 @@ use crate::client_state::AccountBound;
 use crate::core_error::BoxError;
 use crate::issue_event::IssueEvent;
 use crate::managed_certificate::ManagedCertificate;
+#[cfg(feature = "mtc")]
+use crate::optional_alternate::OptionalAlternate;
 use crate::renew_error::RenewError;
 use crate::renewal_event::{RenewalEvent, RenewalTrigger};
 use crate::renewal_policy::{AriUsage, RenewalDecision, RenewalPolicy, RenewalReason};
@@ -41,6 +47,10 @@ use crate::renewal_timing;
 /// the CA's `Retry-After` says if that is longer, as with `rateLimited` errors. The consecutive
 /// failures are saved with the state, so restarting does not retry early.
 ///
+/// With the `mtc` feature, a check that issues nothing, or follows a renewal, also downloads the
+/// certificate's optional alternate chains that are due, such as the landmark-relative form of a
+/// Merkle Tree Certificate; see [`download_alternates`](Self::download_alternates).
+///
 /// The renewer holds no state of its own: everything lives in the store and the managed
 /// certificates, and every decision reads the current time. Two renewers must not manage the
 /// same certificate in the same store at the same time.
@@ -53,7 +63,8 @@ pub struct Renewer<S> {
 /// What a check found out before issuing anything; see [`Renewer::plan`].
 #[derive(Debug)]
 pub struct RenewalPlan {
-    metadata: Option<CertMetadata>,
+    /// The stored certificate, boxed because plans are moved through several layers of futures.
+    current: Option<Box<CertificateBundle>>,
     state: RenewalState,
     action: PlannedAction,
     next_check: OffsetDateTime,
@@ -126,7 +137,7 @@ impl RenewalPlan {
     /// Returns the metadata of the stored certificate, or `None` if none is stored.
     #[must_use]
     pub fn metadata(&self) -> Option<&CertMetadata> {
-        self.metadata.as_ref()
+        self.current.as_deref().map(CertificateBundle::metadata)
     }
 
     /// Returns the renewal state the plan is based on.
@@ -181,8 +192,9 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
     /// Checks a certificate and renews it if it is missing or due; see the
     /// [type documentation](Self).
     ///
-    /// `deploy` is called with every new certificate after it was saved and published; a
-    /// failure is reported to `on_event` and does not undo the renewal. As with
+    /// `deploy` is called with every new certificate after it was saved and published, and with
+    /// the `mtc` feature also with every new version that adds a downloaded optional alternate
+    /// chain; a failure is reported to `on_event` and does not undo the renewal. As with
     /// [`Issuer::issue_with_events`](crate::Issuer::issue_with_events), the hooks may borrow local
     /// state, which keeps the future from being `Send`.
     pub async fn check<T, D, E>(
@@ -200,33 +212,42 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             Ok(plan) => plan,
             Err(error) => return failed_check(error, None),
         };
-        match plan.action {
-            PlannedAction::RenewAt { at, reason } => Checked {
-                outcome: CheckOutcome::Scheduled { at, reason },
-                next_check: plan.next_check,
-            },
-            PlannedAction::BackingOff { until } => Checked {
-                outcome: CheckOutcome::BackingOff { until },
-                next_check: plan.next_check,
-            },
+        let (outcome, plan) = match plan.action {
+            PlannedAction::RenewAt { at, reason } => {
+                (CheckOutcome::Scheduled { at, reason }, Some(plan))
+            }
+            PlannedAction::BackingOff { until } => (CheckOutcome::BackingOff { until }, Some(plan)),
             PlannedAction::Issue | PlannedAction::RenewNow { .. } => {
                 match self.attempt(certificate, plan, &deploy, &on_event).await {
-                    Ok(bundle) => {
+                    Ok(bundle) => (
+                        CheckOutcome::Renewed {
+                            metadata: bundle.metadata().clone(),
+                        },
                         // Planning again fetches the new certificate's ARI response right away.
-                        let next_check = match self.plan(certificate, &on_event).await {
-                            Ok(plan) => plan.next_check,
-                            Err(_) => after(renewal_timing::FIRST_FAILURE_BACKOFF),
-                        };
-                        Checked {
-                            outcome: CheckOutcome::Renewed {
-                                metadata: bundle.metadata().clone(),
-                            },
-                            next_check,
-                        }
-                    }
-                    Err((error, retry_at)) => failed_check(error, Some(retry_at)),
+                        self.plan(certificate, &on_event).await.ok(),
+                    ),
+                    Err((error, retry_at)) => return failed_check(error, Some(retry_at)),
                 }
             }
+        };
+        let Some(plan) = plan else {
+            return Checked {
+                outcome,
+                next_check: after(renewal_timing::FIRST_FAILURE_BACKOFF),
+            };
+        };
+        let next_check = plan.next_check;
+        #[cfg(feature = "mtc")]
+        let next_check = match self
+            .download_alternates(certificate, plan, &deploy, &on_event)
+            .await
+        {
+            Some(next_download) => next_check.min(next_download),
+            None => next_check,
+        };
+        Checked {
+            outcome,
+            next_check,
         }
     }
 
@@ -251,11 +272,10 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             .store
             .load_certificate(&name)
             .await
-            .map_err(RenewError::Storage)?;
-        let metadata = current.as_ref().map(|bundle| bundle.metadata().clone());
-        let serial = metadata
-            .as_ref()
-            .map(|metadata| metadata.serial_hex.clone());
+            .map_err(RenewError::Storage)?
+            .map(Box::new);
+        let metadata = current.as_deref().map(CertificateBundle::metadata);
+        let serial = metadata.map(|metadata| metadata.serial_hex.clone());
         let mut state = match self.store.load_renewal_state(&name).await {
             Ok(state) => state.unwrap_or_default(),
             Err(error) => {
@@ -274,7 +294,6 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
 
         let now = OffsetDateTime::now_utc();
         let ari = metadata
-            .as_ref()
             .and_then(|metadata| self.ari_target(certificate.issuer().client(), metadata, now));
         if let Some(cert_id) = ari
             && state
@@ -295,7 +314,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
         }
 
         let now = OffsetDateTime::now_utc();
-        let action = match &metadata {
+        let action = match metadata {
             None => PlannedAction::Issue,
             Some(metadata) => {
                 match self
@@ -333,7 +352,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             }
         };
         Ok(RenewalPlan {
-            metadata,
+            current,
             state,
             action,
             next_check,
@@ -421,8 +440,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
         // Only name a certificate the CA's ARI endpoint recognized: CAs reject orders that
         // replace a certificate they do not know, such as one from another CA.
         let replaces = plan
-            .metadata
-            .as_ref()
+            .metadata()
             .filter(|_| self.policy.ari == AriUsage::Prefer && plan.state.renewal_info.is_some())
             .and_then(|metadata| metadata.ari_cert_id.clone());
         on_event(&RenewalEvent::Renewing {
@@ -499,6 +517,221 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             on_event(&RenewalEvent::StateNotSaved { error: &error }).await;
         }
     }
+}
+
+#[cfg(feature = "mtc")]
+impl<S: CertStore + RenewalStateStore> Renewer<S> {
+    /// Downloads the optional alternate chains (draft-ietf-plants-merkle-tree-certs-09 §9.1) of
+    /// the planned certificate that are due, such as the landmark-relative form of a Merkle Tree
+    /// Certificate, saves them with the certificate as a new version and calls `deploy` with it.
+    /// `plan` must come from [`plan`](Self::plan) for the same certificate.
+    /// [`check`](Self::check) does this for every certificate it does not renew, and right after
+    /// a renewal.
+    ///
+    /// A chain is due at the first check after issuance. While the CA answers that it is not
+    /// ready yet (HTTP 202), it is due again when the CA's `Retry-After` says, kept between one
+    /// minute and one day, or after 15 minutes without it; a landmark-relative certificate
+    /// becomes available after the CA's next landmark. Failed downloads back off like ARI fetches.
+    /// Nothing is downloaded once the certificate has expired.
+    ///
+    /// The certificate's [`CertWatch`](crate::CertWatch) keeps serving the chain the order
+    /// returned: choosing between the forms of a certificate for each client takes trust anchor
+    /// IDs, which rustls does not support yet. `FsStore` adds every chain to the certificate's PEM
+    /// credential list for servers that do.
+    ///
+    /// Returns when the next download is due, or `None` if no chain is waiting. Failures are only
+    /// reported to `on_event`.
+    pub async fn download_alternates<T, D, E>(
+        &self,
+        certificate: &ManagedCertificate<T>,
+        plan: RenewalPlan,
+        deploy: D,
+        on_event: E,
+    ) -> Option<OffsetDateTime>
+    where
+        T: HttpTransport,
+        D: AsyncFn(&CertificateBundle) -> Result<(), BoxError>,
+        E: AsyncFn(&RenewalEvent<'_>),
+    {
+        let RenewalPlan {
+            current, mut state, ..
+        } = plan;
+        let mut bundle = current?;
+        let now = OffsetDateTime::now_utc();
+        if bundle.metadata().not_after <= now {
+            return None;
+        }
+        let waiting: Vec<Url> = bundle
+            .optional_alternates()
+            .iter()
+            .filter(|alternate| alternate.path().is_none())
+            .map(|alternate| alternate.url().clone())
+            .collect();
+        let scheduled = state.alternate_downloads.len();
+        state
+            .alternate_downloads
+            .retain(|download| waiting.contains(&download.url));
+        let mut changed = state.alternate_downloads.len() != scheduled;
+        let mut downloaded = Vec::new();
+        for url in waiting {
+            if find_download(&state, &url).is_some_and(|download| download.next_attempt > now) {
+                continue;
+            }
+            changed = true;
+            let fetched = certificate
+                .issuer()
+                .client()
+                .download_optional_alternate(&url, bundle.chain_pem())
+                .await;
+            let now = OffsetDateTime::now_utc();
+            let failures = find_download(&state, &url).map_or(0, |download| download.failures);
+            match fetched {
+                Ok(OptionalAlternate::Ready(chain)) => {
+                    match bundle.set_alternate_chain(&url, &chain.chain_pem, chain.properties) {
+                        Ok(()) => downloaded.push(url),
+                        Err(error) => {
+                            let next_attempt = schedule_download(
+                                &mut state,
+                                &url,
+                                now + renewal_timing::failure_backoff(failures + 1, entropy()),
+                                failures + 1,
+                            );
+                            on_event(&RenewalEvent::AlternateNotSaved {
+                                url: &url,
+                                error: &error,
+                                next_attempt,
+                            })
+                            .await;
+                        }
+                    }
+                }
+                Ok(OptionalAlternate::Pending { retry_after }) => {
+                    let next_attempt = schedule_download(
+                        &mut state,
+                        &url,
+                        now + renewal_timing::alternate_interval(retry_after, now),
+                        0,
+                    );
+                    on_event(&RenewalEvent::AlternatePending {
+                        url: &url,
+                        next_attempt,
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    let next_attempt = schedule_download(
+                        &mut state,
+                        &url,
+                        now + renewal_timing::alternate_retry(&error, failures + 1, now),
+                        failures + 1,
+                    );
+                    on_event(&RenewalEvent::AlternateFailed {
+                        url: &url,
+                        error: &error,
+                        next_attempt,
+                    })
+                    .await;
+                }
+            }
+        }
+        if !downloaded.is_empty() {
+            self.save_alternates(&bundle, &downloaded, &mut state, &deploy, &on_event)
+                .await;
+        }
+        if changed {
+            self.save_state(bundle.name(), &state, &on_event).await;
+        }
+        state
+            .alternate_downloads
+            .iter()
+            .map(|download| download.next_attempt)
+            .min()
+    }
+
+    /// Saves a bundle with newly downloaded optional alternate chains and deploys it. If the
+    /// bundle cannot be saved, schedules the chains to be downloaded again.
+    async fn save_alternates<D, E>(
+        &self,
+        bundle: &CertificateBundle,
+        downloaded: &[Url],
+        state: &mut RenewalState,
+        deploy: &D,
+        on_event: &E,
+    ) where
+        D: AsyncFn(&CertificateBundle) -> Result<(), BoxError>,
+        E: AsyncFn(&RenewalEvent<'_>),
+    {
+        if let Err(error) = self.store.save_certificate(bundle).await {
+            let now = OffsetDateTime::now_utc();
+            for url in downloaded {
+                let failures =
+                    find_download(state, url).map_or(0, |download| download.failures) + 1;
+                let next_attempt = schedule_download(
+                    state,
+                    url,
+                    now + renewal_timing::failure_backoff(failures, entropy()),
+                    failures,
+                );
+                on_event(&RenewalEvent::AlternateNotSaved {
+                    url,
+                    error: &error,
+                    next_attempt,
+                })
+                .await;
+            }
+            return;
+        }
+        state
+            .alternate_downloads
+            .retain(|download| !downloaded.contains(&download.url));
+        for alternate in bundle.optional_alternates() {
+            if let Some(path) = alternate.path()
+                && downloaded.contains(alternate.url())
+            {
+                on_event(&RenewalEvent::AlternateDownloaded {
+                    url: alternate.url(),
+                    path,
+                })
+                .await;
+            }
+        }
+        if let Err(error) = deploy(bundle).await {
+            on_event(&RenewalEvent::DeployFailed { error: &error }).await;
+        }
+    }
+}
+
+/// Returns when the renewer downloads the optional alternate chain from `url` again.
+#[cfg(feature = "mtc")]
+fn find_download<'state>(
+    state: &'state RenewalState,
+    url: &Url,
+) -> Option<&'state AlternateDownload> {
+    state
+        .alternate_downloads
+        .iter()
+        .find(|download| download.url == *url)
+}
+
+/// Schedules the next attempt to download the optional alternate chain from `url` and returns its
+/// time.
+#[cfg(feature = "mtc")]
+fn schedule_download(
+    state: &mut RenewalState,
+    url: &Url,
+    next_attempt: OffsetDateTime,
+    failures: u32,
+) -> OffsetDateTime {
+    let download = AlternateDownload::new(url.clone(), next_attempt, failures);
+    match state
+        .alternate_downloads
+        .iter_mut()
+        .find(|download| download.url == *url)
+    {
+        Some(scheduled) => *scheduled = download,
+        None => state.alternate_downloads.push(download),
+    }
+    next_attempt
 }
 
 /// Fetches the ARI response into `state` and schedules the next fetch.

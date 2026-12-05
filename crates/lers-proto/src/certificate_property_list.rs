@@ -1,6 +1,7 @@
 use std::fmt::{self, Debug, Formatter};
 
 use crate::proto_error::ProtoError;
+use crate::tls_reader::Reader;
 use crate::trust_anchor_id::TrustAnchorId;
 use crate::trust_anchor_id_pattern::TrustAnchorIdPattern;
 
@@ -39,19 +40,19 @@ impl CertificatePropertyList {
     /// trust anchor ID or pattern is malformed.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
         let invalid = |reason| ProtoError::InvalidCertificateProperties { reason };
-        let mut reader = Reader(bytes);
-        let mut list = Reader(
+        let mut reader = Reader::new(bytes);
+        let mut list = Reader::new(
             reader
                 .vector_u16()
                 .ok_or(invalid("the list is truncated"))?,
         );
-        if !reader.0.is_empty() {
+        if !reader.is_empty() {
             return Err(invalid("data follows the list"));
         }
         let mut properties: Vec<CertificateProperty> = Vec::new();
         let mut trust_anchor_id = None;
         let mut trust_anchor_groups = Vec::new();
-        while !list.0.is_empty() {
+        while !list.is_empty() {
             let (Some(property_type), Some(data)) = (list.u16(), list.vector_u16()) else {
                 return Err(invalid("a property is truncated"));
             };
@@ -177,59 +178,24 @@ impl Debug for CertificateProperty {
 /// and at least one pattern, each with a one-byte length.
 fn patterns(data: &[u8]) -> Result<Vec<TrustAnchorIdPattern>, ProtoError> {
     let invalid = |reason| ProtoError::InvalidCertificateProperties { reason };
-    let mut reader = Reader(data);
-    let mut list = Reader(
+    let mut reader = Reader::new(data);
+    let mut list = Reader::new(
         reader
             .vector_u16()
             .ok_or(invalid("the trust_anchor_groups property is truncated"))?,
     );
-    if !reader.0.is_empty() {
+    if !reader.is_empty() {
         return Err(invalid("data follows the trust_anchor_groups patterns"));
     }
-    if list.0.is_empty() {
+    if list.is_empty() {
         return Err(invalid("the trust_anchor_groups property has no pattern"));
     }
     let mut patterns = Vec::new();
-    while !list.0.is_empty() {
+    while !list.is_empty() {
         let pattern = list
             .vector_u8()
             .ok_or(invalid("a trust_anchor_groups pattern is truncated"))?;
         patterns.push(TrustAnchorIdPattern::from_bytes(pattern)?);
     }
     Ok(patterns)
-}
-
-/// Reads TLS presentation language values (RFC 9846 §3) from the front of a byte string.
-struct Reader<'input>(&'input [u8]);
-
-impl<'input> Reader<'input> {
-    fn take(&mut self, len: usize) -> Option<&'input [u8]> {
-        let (taken, rest) = self.0.split_at_checked(len)?;
-        self.0 = rest;
-        Some(taken)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        let (&value, rest) = self.0.split_first()?;
-        self.0 = rest;
-        Some(value)
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        let (&bytes, rest) = self.0.split_first_chunk::<2>()?;
-        self.0 = rest;
-        Some(u16::from_be_bytes(bytes))
-    }
-
-    /// Reads a vector with a one-byte length prefix.
-    fn vector_u8(&mut self) -> Option<&'input [u8]> {
-        let len = self.u8()?;
-        self.take(usize::from(len))
-    }
-
-    /// Reads a vector with a two-byte length prefix.
-    fn vector_u16(&mut self) -> Option<&'input [u8]> {
-        let len = self.u16()?;
-        self.take(usize::from(len))
-    }
 }

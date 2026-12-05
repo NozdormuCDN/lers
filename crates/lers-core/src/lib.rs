@@ -16,7 +16,9 @@
 //! that come with the chain (draft-ietf-tls-trust-anchor-ids-08). [`IssuedCertificate`] then also
 //! lists the optional alternate chains that the CA links from the certificate, such as the
 //! landmark-relative form of a Merkle Tree Certificate (draft-ietf-plants-merkle-tree-certs-09),
-//! and `AcmeClient::download_optional_alternate` fetches them.
+//! and `AcmeClient::download_optional_alternate` fetches them. The `Renewer` keeps both in
+//! storage and downloads each optional alternate chain once the CA has it, while `CertWatch`
+//! keeps serving the chain the order returned.
 //!
 //! This crate never reads process environment variables; all configuration is passed in
 //! explicitly.

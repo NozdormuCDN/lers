@@ -15,6 +15,8 @@ use crate::ca_directory::CaDirectory;
 use crate::cert_issue::IssueArgs;
 use crate::cert_renew::RenewArgs;
 use crate::cli_error::CliError;
+#[cfg(feature = "mtc")]
+use crate::mtc_report;
 use crate::remote_address::RemoteAddress;
 use crate::remote_certificate;
 use crate::report;
@@ -33,6 +35,15 @@ pub(crate) enum CertCommand {
     /// the CA offers one, and otherwise when its remaining days run low. After a failed attempt,
     /// the next one waits 5 minutes, doubling up to 6 hours, or as long as the CA asks; `--force`
     /// renews anyway. Run it regularly, for example daily from cron or a systemd timer.
+    #[cfg_attr(feature = "mtc", doc = "")]
+    #[cfg_attr(
+        feature = "mtc",
+        doc = "For the certificates that are not renewed, the optional alternate chains that are \
+               due, such as the landmark-relative form of a Merkle Tree Certificate, are \
+               downloaded and saved with the certificate, except in a dry run. A chain that the \
+               CA does not have ready yet is due again when the CA's `Retry-After` says, kept \
+               between one minute and one day, or after 15 minutes without it."
+    )]
     Renew(RenewArgs),
     /// Revoke a certificate
     Revoke(RevokeArgs),
@@ -40,6 +51,14 @@ pub(crate) enum CertCommand {
     ///
     /// With `--server`, the CA's ARI suggested window (RFC 9773) for the certificate of `--file`
     /// or `--remote` is shown too, and the renewal decision follows it.
+    #[cfg_attr(feature = "mtc", doc = "")]
+    #[cfg_attr(
+        feature = "mtc",
+        doc = "Merkle Tree Certificates are described too: their CA, their entry in the CA's \
+               issuance log and the subtree that their proof covers, and, from storage, their \
+               trust anchor IDs, their optional alternate chains, such as the landmark-relative \
+               certificate, and the PEM credential list of all their certification paths."
+    )]
     Inspect(InspectArgs),
 }
 
@@ -137,8 +156,7 @@ impl InspectArgs {
         if let Some(address) = &self.remote {
             let chain =
                 remote_certificate::fetch_chain(address, trust.anchors()?.verifier()?).await?;
-            let metadata = CertMetadata::from_leaf_der(chain.leaf.as_ref())?;
-            self.leaf(out, &address.to_string(), &metadata, &trust, now)
+            self.leaf(out, &address.to_string(), chain.leaf.as_ref(), &trust, now)
                 .await?;
             let count = chain.intermediates.len() + 1;
             writeln!(
@@ -162,9 +180,8 @@ impl InspectArgs {
                 source,
             })?;
             let leaf = first_certificate(&bytes, path)?;
-            let metadata = CertMetadata::from_leaf_der(leaf.as_ref())?;
             return self
-                .leaf(out, &path.display().to_string(), &metadata, &trust, now)
+                .leaf(out, &path.display().to_string(), leaf.as_ref(), &trust, now)
                 .await;
         }
         let store = self.storage.store();
@@ -190,24 +207,27 @@ impl InspectArgs {
                 &report::decision(&decision),
                 now,
             )?;
+            #[cfg(feature = "mtc")]
+            mtc_report::bundle(out, &bundle, &store.credentials_path(name))?;
         }
         Ok(())
     }
 
-    /// Writes the metadata of the certificate of `--file` or `--remote` and when it is renewed,
-    /// following its ARI window when `--server` is given. Failing to fetch the window is reported
-    /// in the output, not as an error, like an untrusted chain; an unusable `--ca-bundle` is an
-    /// error.
+    /// Writes the metadata of the certificate of `--file` or `--remote`, given as the DER leaf
+    /// certificate, and when it is renewed, following its ARI window when `--server` is given.
+    /// Failing to fetch the window is reported in the output, not as an error, like an untrusted
+    /// chain; an unusable `--ca-bundle` is an error.
     async fn leaf(
         &self,
         out: &mut impl Write,
         label: &str,
-        metadata: &CertMetadata,
+        der: &[u8],
         trust: &TrustArgs,
         now: OffsetDateTime,
     ) -> Result<(), CliError> {
+        let metadata = CertMetadata::from_leaf_der(der)?;
         let renewal_info = match &self.server {
-            Some(server) => Some(fetch_renewal_info(server, metadata, trust.transport()?).await),
+            Some(server) => Some(fetch_renewal_info(server, &metadata, trust.transport()?).await),
             None => None,
         };
         let policy = RenewalPolicy {
@@ -218,8 +238,8 @@ impl InspectArgs {
             .as_ref()
             .and_then(|fetched| fetched.as_ref().ok());
         // Without randomness, the decision names the start of the window.
-        let decision = policy.decide(metadata, window, now, 0);
-        report::certificate(out, label, metadata, &report::decision(&decision), now)?;
+        let decision = policy.decide(&metadata, window, now, 0);
+        report::certificate(out, label, &metadata, &report::decision(&decision), now)?;
         match renewal_info {
             None => {}
             Some(Ok(info)) => {
@@ -241,6 +261,8 @@ impl InspectArgs {
             }
             Some(Err(reason)) => writeln!(out, "  ARI window     unavailable: {reason}")?,
         }
+        #[cfg(feature = "mtc")]
+        mtc_report::leaf(out, der)?;
         Ok(())
     }
 }
