@@ -19,6 +19,7 @@ use crate::created_records::CreatedRecords;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
 use crate::propagation::Propagation;
+use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
 use crate::request_signing::{CanonicalRequest, sha256_hex};
 use crate::tc3_signer;
@@ -136,15 +137,16 @@ struct CreatedRecord {
 }
 
 impl DnspodDnsProvider {
-    /// Creates a provider that connects with a [`ReqwestTransport`].
+    /// Creates a provider that connects with a [`ReqwestTransport`], through the proxy of
+    /// `options` if it names one.
     ///
     /// # Errors
     ///
     /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request, and
     /// [`DnsError::Transport`] if the transport cannot be set up.
-    pub fn new(config: DnspodDnsConfig) -> Result<Self, DnsError> {
+    pub fn new(config: DnspodDnsConfig, options: &ProviderOptions) -> Result<Self, DnsError> {
         let timeout = Duration::from_secs(config.timeout_secs.get());
-        let transport = cloud_api::default_transport(KIND, timeout)?;
+        let transport = cloud_api::default_transport(KIND, timeout, options)?;
         Self::with_transport(config, transport)
     }
 }
@@ -404,8 +406,8 @@ impl ConfigurableProvider for DnspodDnsProvider {
         "DNSPod (Tencent Cloud): manages TXT records through API 3.0 with a SecretId and SecretKey";
     type Config = DnspodDnsConfig;
 
-    fn from_config(config: Self::Config) -> Result<Self, DnsError> {
-        Self::new(config)
+    fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
+        Self::new(config, options)
     }
 }
 

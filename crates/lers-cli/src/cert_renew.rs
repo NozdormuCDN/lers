@@ -121,7 +121,7 @@ impl RenewArgs {
         }
 
         let client = self.account.connect(renewer.store(), &self.trust).await?;
-        let method = self.challenge.method()?;
+        let method = self.challenge.method(&self.trust.provider_options()?)?;
         let method_text = method.to_string();
         let (mut challenge, solvers) = ChallengeSetup::new(method);
         let mut due = Vec::new();

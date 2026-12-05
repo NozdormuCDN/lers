@@ -19,6 +19,7 @@ use crate::cert_renew::RenewArgs;
 use crate::cli_error::CliError;
 #[cfg(feature = "mtc")]
 use crate::mtc_report;
+use crate::proxy_args::ProxyArgs;
 use crate::remote_address::RemoteAddress;
 use crate::remote_certificate;
 use crate::report;
@@ -92,6 +93,7 @@ pub(crate) struct RevokeArgs {
 #[derive(Debug, Args)]
 #[command(group = ArgGroup::new("single").args(["file", "remote"]))]
 #[command(group = ArgGroup::new("network").args(["remote", "server"]).multiple(true))]
+#[command(group = ArgGroup::new("proxied").args(["proxy"]).requires("server"))]
 pub(crate) struct InspectArgs {
     /// Certificate name; omit to list every certificate in the storage directory
     #[arg(long, short = 'n', value_name = "NAME", conflicts_with_all = ["file", "remote"])]
@@ -102,7 +104,8 @@ pub(crate) struct InspectArgs {
     /// Connect to this TLS server and show the certificate it presents (port 443 by default;
     /// write an IPv6 address with a port as `[2001:db8::1]:8443`)
     ///
-    /// The chain is shown even when it is not trusted, together with the reason.
+    /// The chain is shown even when it is not trusted, together with the reason. The connection
+    /// is direct, even with `--proxy`.
     #[arg(long, value_name = "HOST[:PORT]")]
     remote: Option<RemoteAddress>,
     /// With `--file` or `--remote`, fetch the certificate's ARI suggested window (RFC 9773) from
@@ -115,6 +118,8 @@ pub(crate) struct InspectArgs {
     /// connecting to the TLS server of `--remote` and the ACME server of `--server`
     #[arg(long, value_name = "FILE", requires = "network")]
     ca_bundle: Option<PathBuf>,
+    #[command(flatten)]
+    proxy: ProxyArgs,
     #[command(flatten)]
     storage: StorageArgs,
 }
@@ -158,7 +163,7 @@ impl RevokeArgs {
 impl InspectArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
         let now = OffsetDateTime::now_utc();
-        let trust = TrustArgs::new(self.ca_bundle.clone());
+        let trust = TrustArgs::new(self.ca_bundle.clone(), self.proxy.clone());
         if let Some(address) = &self.remote {
             let chain =
                 remote_certificate::fetch_chain(address, trust.anchors()?.verifier()?).await?;

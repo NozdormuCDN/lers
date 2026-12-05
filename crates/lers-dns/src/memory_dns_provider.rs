@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 use crate::concurrency_policy::ConcurrencyPolicy;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
 
 type RecordSet = BTreeMap<Fqdn, BTreeSet<Dns01TxtValue>>;
@@ -104,7 +105,7 @@ impl ConfigurableProvider for MemoryDnsProvider {
     const DESCRIPTION: &'static str = "Keeps TXT records in process memory for tests and dry runs";
     type Config = MemoryDnsConfig;
 
-    fn from_config(config: Self::Config) -> Result<Self, DnsError> {
+    fn from_config(config: Self::Config, _: &ProviderOptions) -> Result<Self, DnsError> {
         Ok(Self::with_concurrency_policy(config.concurrency))
     }
 }

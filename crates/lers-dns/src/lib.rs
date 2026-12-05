@@ -6,7 +6,8 @@
 //!   single process can hold hundreds of instances of the same vendor, each with its own
 //!   credentials.
 //! - [`ProviderRegistry`]: builds instances by name from a [`ProviderConfig`], a tree of settings
-//!   read from TOML, JSON or another format, whose strings are zeroized on drop. Cargo features
+//!   read from TOML, JSON or another format, whose strings are zeroized on drop, and from the
+//!   [`ProviderOptions`] that all instances share, such as a proxy for cloud APIs. Cargo features
 //!   control which built-in providers are compiled in.
 //! - [`ZoneLocator`]: hickory-based CNAME following and zone discovery; it also asks the
 //!   authoritative name servers of a zone whether they serve a TXT record yet.
@@ -47,6 +48,7 @@ mod exec_dns_provider;
 mod memory_dns_provider;
 mod propagation;
 mod provider_config;
+mod provider_options;
 mod provider_registry;
 #[cfg(any(
     feature = "provider-alidns",
@@ -80,6 +82,7 @@ pub use exec_dns_provider::{ExecDnsConfig, ExecDnsProvider};
 pub use memory_dns_provider::{MemoryDnsConfig, MemoryDnsProvider};
 pub use propagation::Propagation;
 pub use provider_config::ProviderConfig;
+pub use provider_options::ProviderOptions;
 pub use provider_registry::{ConfigurableProvider, ProviderInfo, ProviderRegistry};
 #[cfg(feature = "provider-route53")]
 pub use route53_dns_provider::{Route53DnsConfig, Route53DnsProvider};

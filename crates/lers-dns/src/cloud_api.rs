@@ -8,6 +8,7 @@ use lers_proto::{Dns01TxtValue, Fqdn};
 use tokio::time;
 
 use crate::dns_error::DnsError;
+use crate::provider_options::ProviderOptions;
 
 /// A request that fails with a transient error is sent at most this many times.
 const MAX_ATTEMPTS: u32 = 3;
@@ -129,13 +130,16 @@ impl From<DnsError> for CallError {
     }
 }
 
-/// Builds the transport that a provider uses unless the caller supplies one.
+/// Builds the transport that a provider uses unless the caller supplies one, which goes through
+/// the proxy of `options` if it names one.
 pub(crate) fn default_transport(
     provider: &str,
     timeout: Duration,
+    options: &ProviderOptions,
 ) -> Result<ReqwestTransport, DnsError> {
     ReqwestTransport::new(&TransportOptions {
         timeout,
+        proxy: options.proxy.clone(),
         ..TransportOptions::default()
     })
     .map_err(|source| DnsError::Transport {

@@ -65,7 +65,9 @@ pub use issue_options::{IssueOptions, UnlistedProfile};
 pub use issue_request::IssueRequest;
 pub use issued_certificate::IssuedCertificate;
 pub use issuer::Issuer;
-pub use lers_http::{HttpError, HttpTransport, ReqwestTransport, TransportOptions, TrustAnchors};
+pub use lers_http::{
+    HttpError, HttpTransport, Proxy, ReqwestTransport, TransportOptions, TrustAnchors,
+};
 pub use managed_certificate::ManagedCertificate;
 pub use nonce_pool::NoncePool;
 #[cfg(feature = "mtc")]

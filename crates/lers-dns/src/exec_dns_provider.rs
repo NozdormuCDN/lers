@@ -14,6 +14,7 @@ use crate::concurrency_policy::ConcurrencyPolicy;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
 use crate::propagation::Propagation;
+use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
 
 /// Default `PATH` for the child process.
@@ -193,7 +194,7 @@ impl ConfigurableProvider for ExecDnsProvider {
         "Runs an external script (controlled env + timeout) to publish and clean up TXT records";
     type Config = ExecDnsConfig;
 
-    fn from_config(config: Self::Config) -> Result<Self, DnsError> {
+    fn from_config(config: Self::Config, _: &ProviderOptions) -> Result<Self, DnsError> {
         Ok(Self::new(config))
     }
 }

@@ -4,8 +4,10 @@ mod common;
 
 use std::error::Error;
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use lers_crypto::{KeyAlgorithm, PrivateKeyMaterial};
 use lers_proto::RenewalInfo;
@@ -112,6 +114,37 @@ async fn save_account(store: &FsStore) -> TestResult {
         .save_account(&AccountId::try_new("default")?, &account)
         .await?;
     Ok(())
+}
+
+/// Starts a proxy on a thread that refuses every request. Returns the proxy's URL and a receiver
+/// of the head of each request it gets.
+fn refusing_proxy() -> Result<(String, mpsc::Receiver<String>), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut buffer = [0; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => head.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            if sender
+                .send(String::from_utf8_lossy(&head).into_owned())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    Ok((url, receiver))
 }
 
 /// Formats a time as `cert inspect` shows it.
@@ -676,6 +709,110 @@ async fn inspect_shows_the_chain_a_tls_server_presents() -> TestResult {
         "{}",
         run.stderr
     );
+    Ok(())
+}
+
+#[test]
+fn commands_send_their_requests_through_the_proxy() -> TestResult {
+    let dir = TempDir::new()?;
+    let password = dir.path().join("proxy-password");
+    fs::write(&password, "s3cret\n")?;
+    let (proxy, requests) = refusing_proxy()?;
+
+    let run = lers(&[
+        "account",
+        "register",
+        "--server",
+        "https://acme.example/directory",
+        "--accept-tos",
+        "--storage",
+        path_str(&dir.path().join("storage"))?,
+        "--proxy",
+        &proxy,
+        "--proxy-user",
+        "lers",
+        "--proxy-password-file",
+        path_str(&password)?,
+    ]);
+
+    assert!(!run.success, "{}", run.stdout);
+    let head = requests
+        .recv_timeout(std::time::Duration::from_secs(10))?
+        .to_ascii_lowercase();
+    assert!(
+        head.starts_with("connect acme.example:443 http/1.1\r\n"),
+        "{head}"
+    );
+    // `lers:s3cret` in base64.
+    assert!(
+        head.contains("\r\nproxy-authorization: basic bgvyczpzm2nyzxq=\r\n"),
+        "{head}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unusable_proxy_settings_are_rejected() -> TestResult {
+    let dir = TempDir::new()?;
+    let storage = path_str(dir.path())?;
+    let register = |proxy: &[&str]| {
+        let mut args = vec![
+            "account",
+            "register",
+            "--server",
+            "https://acme.example/directory",
+            "--storage",
+            storage,
+        ];
+        args.extend_from_slice(proxy);
+        lers(&args)
+    };
+
+    let run = register(&["--proxy", "socks5://proxy.example:1080"]);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("lers::proxy::invalid"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("the scheme must be http or https"),
+        "{}",
+        run.stderr
+    );
+
+    let run = register(&["--proxy", "http://lers:s3cret@proxy.example:3128"]);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("the URL must not contain credentials"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("s3cret"), "{}", run.stderr);
+
+    let run = register(&[
+        "--proxy",
+        "http://proxy.example:3128",
+        "--proxy-user",
+        "lers",
+    ]);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("--proxy-password-file"),
+        "{}",
+        run.stderr
+    );
+
+    let run = lers(&[
+        "cert",
+        "inspect",
+        "--file",
+        storage,
+        "--proxy",
+        "http://proxy.example:3128",
+    ]);
+    assert!(!run.success);
+    assert!(run.stderr.contains("--server"), "{}", run.stderr);
     Ok(())
 }
 

@@ -7,11 +7,12 @@ use std::num::{NonZeroU16, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lers_core::{AriUsage, CertificateSpec, RenewalPolicy, TermsOfService};
+use lers_core::{AriUsage, CertificateSpec, Proxy, RenewalPolicy, TermsOfService};
 use lers_crypto::KeyAlgorithm;
-use lers_dns::{DnsError, DynDnsProvider, ProviderConfig, ProviderRegistry};
+use lers_dns::{DnsError, DynDnsProvider, ProviderConfig, ProviderOptions, ProviderRegistry};
 use lers_storage::{AccountId, CertName};
 use serde::Deserialize;
+use url::Url;
 use zeroize::Zeroizing;
 
 use crate::ca_directory::CaDirectory;
@@ -21,6 +22,7 @@ use crate::cli_error::CliError;
 use crate::config_subject::ConfigSubject;
 use crate::contact::Contact;
 use crate::deploy_hook::DeployHook;
+use crate::proxy_args;
 use crate::report;
 use crate::resolver_address::ResolverAddress;
 use crate::trust_args;
@@ -81,6 +83,24 @@ pub(crate) struct DaemonSettings {
     /// is asked to validate it.
     #[serde(default = "default_dns_propagation_check")]
     pub(crate) dns_propagation_check: bool,
+    /// Proxy of the HTTP requests to the CAs and to the DNS provider APIs.
+    #[serde(default)]
+    pub(crate) proxy: Option<ProxySettings>,
+}
+
+/// `[daemon.proxy]`: the proxy of the HTTP requests to the CAs and to the DNS provider APIs.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProxySettings {
+    /// Proxy URL: `http://` or `https://`.
+    pub(crate) url: Url,
+    /// User name for basic authentication; goes with `password_file`.
+    #[serde(default)]
+    pub(crate) username: Option<String>,
+    /// File holding the password for basic authentication, read when the configuration is
+    /// loaded.
+    #[serde(default)]
+    pub(crate) password_file: Option<PathBuf>,
 }
 
 /// `[renewal]`.
@@ -336,11 +356,13 @@ impl LersConfig {
     pub(crate) fn build_dns_providers(
         &mut self,
         registry: &ProviderRegistry,
+        options: &ProviderOptions,
     ) -> Result<BTreeMap<String, DynDnsProvider>, CliError> {
         self.dns_providers
             .iter_mut()
             .map(|settings| {
-                build_dns_provider(registry, &settings.kind, mem::take(&mut settings.config))
+                let config = mem::take(&mut settings.config);
+                build_dns_provider(registry, &settings.kind, config, options)
                     .map(|provider| (settings.name.clone(), provider))
                     .map_err(|source| CliError::dns_provider(settings.name.clone(), source))
             })
@@ -357,6 +379,14 @@ impl LersConfig {
             self.daemon.check_interval_secs, self.daemon.cleanup_timeout_secs
         )?;
         writeln!(out, "Renewal policy      {}", self.renewal.describe())?;
+        if let Some(proxy) = &self.daemon.proxy {
+            match &proxy.username {
+                Some(username) => {
+                    writeln!(out, "Proxy               {} (user {username})", proxy.url)?;
+                }
+                None => writeln!(out, "Proxy               {}", proxy.url)?,
+            }
+        }
         if let Some(address) = self.http01_listen() {
             writeln!(out, "HTTP-01 server      {address}")?;
         }
@@ -394,63 +424,15 @@ impl LersConfig {
             )?;
         }
         for tenant in &self.tenants {
-            writeln!(out, "Tenant {}", tenant.name)?;
-            writeln!(out, "  CA directory      {}", tenant.directory)?;
-            if let Some(bundle) = &tenant.ca_bundle {
-                writeln!(out, "  CA bundle         {}", bundle.display())?;
-            }
-            writeln!(out, "  Contact           {}", report::join(&tenant.contact))?;
-            writeln!(
-                out,
-                "  Terms of service  {}",
-                tenant.terms_of_service.describe()
-            )?;
-            writeln!(out, "  Account key       {}", tenant.account_key)?;
-            if let Some(eab) = &tenant.eab {
-                writeln!(
-                    out,
-                    "  EAB               key ID {}, HMAC key file {}",
-                    eab.key_id,
-                    eab.hmac_key_file.display()
-                )?;
-            }
-            for certificate in &tenant.certificates {
-                writeln!(out, "  Certificate {}", certificate.name)?;
-                writeln!(
-                    out,
-                    "    Subjects        {}",
-                    report::join(certificate.subjects.iter().map(ConfigSubject::get))
-                )?;
-                let provider = match (&certificate.dns_provider, &certificate.webroot) {
-                    (Some(name), _) => format!(" (DNS provider {name})"),
-                    (None, Some(webroot)) => format!(" (webroot {})", webroot.display()),
-                    (None, None) => String::new(),
-                };
-                writeln!(
-                    out,
-                    "    Challenge type  {}{provider}",
-                    certificate.challenge.challenge_type()
-                )?;
-                writeln!(out, "    Key algorithm   {}", certificate.key_type)?;
-                writeln!(
-                    out,
-                    "    Profile         {}",
-                    certificate.profile.as_deref().unwrap_or("-")
-                )?;
-                if let Some(issuer) = &certificate.preferred_chain {
-                    writeln!(out, "    Preferred chain {issuer}")?;
-                }
-                writeln!(
-                    out,
-                    "    Deploy hook     {}",
-                    certificate.deploy_hook.as_deref().unwrap_or("-")
-                )?;
-            }
+            tenant.describe(out)?;
         }
         Ok(())
     }
 
     fn check(&self) -> Result<(), ConfigIssue> {
+        if let Some(proxy) = &self.daemon.proxy {
+            proxy.check()?;
+        }
         let mut providers = BTreeSet::new();
         for provider in &self.dns_providers {
             if provider.name.is_empty() {
@@ -521,6 +503,92 @@ impl DaemonSettings {
     /// Timeout for the cleanup tasks.
     pub(crate) fn cleanup_timeout(&self) -> Duration {
         Duration::from_secs(self.cleanup_timeout_secs.get())
+    }
+
+    /// Builds the proxy of `[daemon.proxy]`, reading its password file; `None` without one.
+    pub(crate) fn proxy(&self) -> Result<Option<Proxy>, CliError> {
+        let Some(settings) = &self.proxy else {
+            return Ok(None);
+        };
+        let credentials = settings
+            .username
+            .as_deref()
+            .zip(settings.password_file.as_deref());
+        proxy_args::build_proxy(&settings.url, credentials).map(Some)
+    }
+}
+
+impl TenantSettings {
+    /// Writes the summary of the tenant and its certificates for `lers daemon --check`.
+    fn describe(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "Tenant {}", self.name)?;
+        writeln!(out, "  CA directory      {}", self.directory)?;
+        if let Some(bundle) = &self.ca_bundle {
+            writeln!(out, "  CA bundle         {}", bundle.display())?;
+        }
+        writeln!(out, "  Contact           {}", report::join(&self.contact))?;
+        writeln!(
+            out,
+            "  Terms of service  {}",
+            self.terms_of_service.describe()
+        )?;
+        writeln!(out, "  Account key       {}", self.account_key)?;
+        if let Some(eab) = &self.eab {
+            writeln!(
+                out,
+                "  EAB               key ID {}, HMAC key file {}",
+                eab.key_id,
+                eab.hmac_key_file.display()
+            )?;
+        }
+        for certificate in &self.certificates {
+            writeln!(out, "  Certificate {}", certificate.name)?;
+            writeln!(
+                out,
+                "    Subjects        {}",
+                report::join(certificate.subjects.iter().map(ConfigSubject::get))
+            )?;
+            let provider = match (&certificate.dns_provider, &certificate.webroot) {
+                (Some(name), _) => format!(" (DNS provider {name})"),
+                (None, Some(webroot)) => format!(" (webroot {})", webroot.display()),
+                (None, None) => String::new(),
+            };
+            writeln!(
+                out,
+                "    Challenge type  {}{provider}",
+                certificate.challenge.challenge_type()
+            )?;
+            writeln!(out, "    Key algorithm   {}", certificate.key_type)?;
+            writeln!(
+                out,
+                "    Profile         {}",
+                certificate.profile.as_deref().unwrap_or("-")
+            )?;
+            if let Some(issuer) = &certificate.preferred_chain {
+                writeln!(out, "    Preferred chain {issuer}")?;
+            }
+            writeln!(
+                out,
+                "    Deploy hook     {}",
+                certificate.deploy_hook.as_deref().unwrap_or("-")
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl ProxySettings {
+    /// Checks the URL and that the user name and the password file come together; the password
+    /// file is read when the proxy is built.
+    fn check(&self) -> Result<(), ConfigIssue> {
+        if self.username.is_some() != self.password_file.is_some() {
+            return Err(ConfigIssue::Invalid(
+                "`[daemon.proxy]`: `username` and `password_file` must be set together".to_owned(),
+            ));
+        }
+        Proxy::new(self.url.clone())
+            .map(drop)
+            .map_err(|error| ConfigIssue::Invalid(format!("`[daemon.proxy]`: {error}")))
     }
 }
 
@@ -700,6 +768,7 @@ pub(crate) fn build_dns_provider(
     registry: &ProviderRegistry,
     kind: &str,
     mut config: ProviderConfig,
+    options: &ProviderOptions,
 ) -> Result<DynDnsProvider, DnsError> {
     if registry.contains(kind) {
         config
@@ -709,7 +778,7 @@ pub(crate) fn build_dns_provider(
                 source: Box::new(source),
             })?;
     }
-    registry.build(kind, &config)
+    registry.build(kind, &config, options)
 }
 
 fn default_check_interval_secs() -> NonZeroU64 {
@@ -781,7 +850,10 @@ kind = "memory"
                 "api.partner.example"
             ]
         );
-        let providers = config.build_dns_providers(&ProviderRegistry::with_builtin_providers())?;
+        let providers = config.build_dns_providers(
+            &ProviderRegistry::with_builtin_providers(),
+            &ProviderOptions::default(),
+        )?;
         assert_eq!(
             providers.keys().map(String::as_str).collect::<Vec<_>>(),
             ["corp-dns", "public-dns"]
@@ -1061,7 +1133,10 @@ directory = "letsencrypt-staging"
     fn provider_configs_are_validated_by_the_registry() -> Result<(), CliError> {
         let text = "[daemon]\nstorage = \"/x\"\n[[dns_provider]]\nname = \"hook\"\nkind = \"exec\"\n[dns_provider.config]\ncommand = \"/bin/true\"\ntimeout_secs = 0\n";
         let mut config = LersConfig::from_toml(text).map_err(|issue| issue.at(Path::new("t")))?;
-        let result = config.build_dns_providers(&ProviderRegistry::with_builtin_providers());
+        let result = config.build_dns_providers(
+            &ProviderRegistry::with_builtin_providers(),
+            &ProviderOptions::default(),
+        );
         assert!(
             matches!(&result, Err(CliError::DnsProvider { name, help: None, .. }) if name == "hook"),
             "{result:?}"
@@ -1071,7 +1146,10 @@ directory = "letsencrypt-staging"
         let text =
             "[daemon]\nstorage = \"/x\"\n[[dns_provider]]\nname = \"cloud\"\nkind = \"nope\"\n";
         let mut config = LersConfig::from_toml(text).map_err(|issue| issue.at(Path::new("t")))?;
-        let result = config.build_dns_providers(&ProviderRegistry::with_builtin_providers());
+        let result = config.build_dns_providers(
+            &ProviderRegistry::with_builtin_providers(),
+            &ProviderOptions::default(),
+        );
         assert!(
             matches!(&result, Err(CliError::DnsProvider { name, help: Some(_), .. })
                 if name == "cloud"),
@@ -1094,7 +1172,7 @@ directory = "letsencrypt-staging"
 
         let mut config = LersConfig::from_toml(&text).map_err(|issue| issue.at(Path::new("t")))?;
         let error = config
-            .build_dns_providers(&registry)
+            .build_dns_providers(&registry, &ProviderOptions::default())
             .err()
             .ok_or("a missing credential file should be rejected")?;
         let chain = report::error_chain(&error);
@@ -1112,7 +1190,7 @@ directory = "letsencrypt-staging"
 
         fs::write(&token, "s3cr3t-token\n")?;
         let mut config = LersConfig::from_toml(&text).map_err(|issue| issue.at(Path::new("t")))?;
-        let providers = config.build_dns_providers(&registry)?;
+        let providers = config.build_dns_providers(&registry, &ProviderOptions::default())?;
         assert_eq!(
             providers.keys().map(String::as_str).collect::<Vec<_>>(),
             ["hook"]
@@ -1121,6 +1199,54 @@ directory = "letsencrypt-staging"
         assert_eq!(
             format!("{:?}", config.dns_providers[0].config),
             "ProviderConfig({})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_daemon_proxy_is_checked_and_its_password_read_from_a_file() -> Result<(), Box<dyn Error>>
+    {
+        let dir = TempDir::new()?;
+        let password = dir.path().join("proxy-password");
+        let text = format!(
+            "[daemon]\nstorage = \"/x\"\n[daemon.proxy]\nurl = \"http://proxy.example:3128\"\n\
+             username = \"lers\"\npassword_file = {}\n",
+            toml::Value::String(password.display().to_string())
+        );
+        let config = LersConfig::from_toml(&text).map_err(|issue| issue.at(Path::new("t")))?;
+        let mut summary = Vec::new();
+        config.describe(&mut summary)?;
+        let summary = String::from_utf8_lossy(&summary);
+        assert!(
+            summary.contains("Proxy               http://proxy.example:3128/ (user lers)\n"),
+            "{summary}"
+        );
+        let error = config
+            .daemon
+            .proxy()
+            .err()
+            .ok_or("a missing password file should be rejected")?;
+        assert!(
+            matches!(error, CliError::ReadFile { ref path, .. } if *path == password),
+            "{error:?}"
+        );
+        fs::write(&password, "s3cret\n")?;
+        let proxy = config.daemon.proxy()?.ok_or("the proxy is configured")?;
+        assert_eq!(proxy.url().as_str(), "http://proxy.example:3128/");
+        assert_eq!(proxy.username(), Some("lers"));
+        assert!(!format!("{proxy:?}").contains("s3cret"));
+
+        let without_password = "[daemon]\nstorage = \"/x\"\n[daemon.proxy]\n\
+                                url = \"http://proxy.example:3128\"\nusername = \"lers\"\n";
+        assert_eq!(
+            invalid(without_password),
+            "`[daemon.proxy]`: `username` and `password_file` must be set together"
+        );
+        let socks =
+            "[daemon]\nstorage = \"/x\"\n[daemon.proxy]\nurl = \"socks5://proxy.example\"\n";
+        assert_eq!(
+            invalid(socks),
+            "`[daemon.proxy]`: invalid proxy: the scheme must be http or https"
         );
         Ok(())
     }

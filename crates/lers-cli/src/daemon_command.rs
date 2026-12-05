@@ -39,7 +39,7 @@ impl DaemonArgs {
     pub(crate) async fn run(&self, out: &mut impl Write) -> Result<(), CliError> {
         let loaded = daemon::load_config(&self.config)?;
         if self.check {
-            let (config, dns) = &loaded;
+            let (config, dns) = (&loaded.config, &loaded.dns);
             config.describe(out)?;
             writeln!(
                 out,

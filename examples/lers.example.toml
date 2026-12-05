@@ -34,6 +34,16 @@ alpn_listen = "[::]:443"
 # lers asks the name servers directly on port 53; set this to false where they cannot be reached.
 dns_propagation_check = true
 
+# Send the HTTP requests to the CAs and to the DNS provider APIs through a proxy. Requests to
+# https URLs go through a CONNECT tunnel, so TLS stays end to end. Without this table, lers
+# connects directly; it ignores environment variables such as HTTPS_PROXY. The DNS propagation
+# check and the challenge servers do not use the proxy.
+# [daemon.proxy]
+# url = "http://proxy.example:3128"
+# Basic authentication, if the proxy asks for it; the password is only ever read from a file.
+# username = "lers"
+# password_file = "/etc/lers/proxy-password"
+
 [renewal]
 # Without a usable ARI window, renew once the remaining validity drops below this percentage of the
 # total lifetime (1 to 99).

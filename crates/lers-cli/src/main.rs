@@ -34,6 +34,7 @@ mod lers_config;
 mod log_level;
 #[cfg(feature = "mtc")]
 mod mtc_report;
+mod proxy_args;
 mod remote_address;
 mod remote_certificate;
 mod renewal_log;
