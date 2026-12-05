@@ -18,7 +18,9 @@ the standalone servers in `lers-solver`. In the CLI, `cert issue` obtains a cert
 the built-in HTTP-01 server, a webroot, the built-in TLS-ALPN-01 listener or a DNS provider and
 saves it to the storage directory, `cert renew` renews the stored certificates that are due, and
 `cert inspect --remote` shows the certificate a TLS server presents; with `--server`, `cert inspect`
-also shows the CA's ARI window for that certificate or for a PEM file. `account update` replaces an
+also shows the CA's ARI window for that certificate or for a PEM file. For stored certificates,
+`cert inspect` shows the ARI window, the next fetch and the last failure that renewal saved, and
+decides with them. `account update` replaces an
 account's contact emails, and `account key-rollover` replaces its key: the new key is saved before
 the CA is asked to switch, and the next command that uses the account keeps whichever key the CA
 accepts, so a lost answer cannot lock the account out. `lers daemon` runs the `Renewer`
