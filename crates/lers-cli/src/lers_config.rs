@@ -90,7 +90,8 @@ pub(crate) struct RenewalSettings {
     /// Renew once the remaining validity drops below this percentage of the total lifetime.
     #[serde(default)]
     remaining_percent: RemainingPercent,
-    /// Fixed number of days before expiry to renew; takes precedence over the percentage.
+    /// Fixed number of days before expiry to renew; takes precedence over the percentage, except
+    /// for certificates whose lifetime is not longer.
     #[serde(default)]
     renew_before_days: Option<NonZeroU16>,
     /// Whether to consult ARI.

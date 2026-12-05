@@ -378,6 +378,20 @@ pub(crate) enum CliError {
     #[diagnostic(code(lers::http))]
     Http(#[from] HttpError),
 
+    /// Another process is changing the storage directory.
+    #[error("storage directory `{}` is in use by another lers process", .path.display())]
+    #[diagnostic(
+        code(lers::storage::locked),
+        help(
+            "try again once the other process has finished, such as another `lers` command or a \
+             round of `lers daemon`"
+        )
+    )]
+    StorageLocked {
+        /// The storage directory.
+        path: PathBuf,
+    },
+
     /// Storage error.
     #[error(transparent)]
     #[diagnostic(code(lers::storage))]

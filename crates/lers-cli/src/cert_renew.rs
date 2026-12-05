@@ -52,6 +52,9 @@ pub(crate) struct RenewArgs {
     preferred_chain: Option<String>,
     /// Without an ARI window from the CA, renew when fewer than this many days remain (default:
     /// a third of the total lifetime)
+    ///
+    /// For a certificate whose lifetime is not longer than this, a third of the lifetime applies
+    /// instead, with a warning, so that the certificate is not renewed on every run.
     #[arg(long, value_name = "DAYS")]
     days: Option<NonZeroU16>,
     /// Ignore the CA's ARI suggested window (RFC 9773) and decide by the remaining days alone
@@ -93,7 +96,8 @@ impl RenewArgs {
     /// does not stop the other certificates; the failures are returned together at the end.
     pub(crate) async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
         self.challenge.check_options()?;
-        let renewer = Renewer::new(self.storage.store(), self.policy());
+        let (store, _lock) = self.storage.lock().await?;
+        let renewer = Renewer::new(store, self.policy());
         let names = cert_command::selected_names(renewer.store(), self.name.clone()).await?;
         if names.is_empty() {
             writeln!(

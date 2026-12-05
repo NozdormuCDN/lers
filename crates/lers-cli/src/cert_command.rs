@@ -132,7 +132,7 @@ impl RevokeArgs {
                 action: "revoking the certificate",
             });
         }
-        let store = self.storage.store();
+        let (store, _lock) = self.storage.lock().await?;
         let bundle = load_bundle(&store, &self.name).await?;
         let path = store.certificate_path(&self.name);
         let leaf = first_certificate(bundle.chain_pem().as_bytes(), &path)?;

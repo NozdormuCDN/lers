@@ -23,9 +23,12 @@ account's contact emails, and `account key-rollover` replaces its key: the new k
 the CA is asked to switch, and the next command that uses the account keeps whichever key the CA
 accepts, so a lost answer cannot lock the account out. `lers daemon` runs the `Renewer`
 for every certificate in its configuration file: it restores or registers each tenant's account,
-shares one connection to each CA between the tenants that use it, issues missing certificates,
-renews due ones through shared challenge servers, publishes them to `CertWatch` and runs their
-deploy hooks.
+gives a restored account the contact in the configuration, switches to the new key after `account
+key-rollover`, shares one connection to each CA between the tenants that use it, issues missing
+certificates, renews due ones through shared challenge servers, publishes them to `CertWatch` and
+runs their deploy hooks. The commands that change the storage directory and each round of the
+daemon hold a lock on it, so a command fails instead of changing the directory during a round,
+and can simply be run again.
 
 ## Workspace
 
