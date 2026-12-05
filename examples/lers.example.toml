@@ -24,6 +24,15 @@ cleanup_timeout_secs = 120
 http_listen = "[::]:80"
 # Standalone TLS-ALPN-01 listener, which runs while a certificate uses tls-alpn-01.
 alpn_listen = "[::]:443"
+# For dns-01: recursive resolvers, each an IP address with an optional port (default 53). lers
+# asks them for the CNAME records of _acme-challenge names, to publish each TXT record at the end
+# of its CNAME chain, and for the zone and the authoritative name servers of the record. Default:
+# the system's resolvers.
+# dns_resolvers = ["192.0.2.53", "[2001:db8::53]:53"]
+# For dns-01: before asking the CA to validate, wait until every authoritative name server of the
+# zone serves the TXT record, for at most the provider's propagation_timeout_secs (default 120).
+# lers asks the name servers directly on port 53; set this to false where they cannot be reached.
+dns_propagation_check = true
 
 [renewal]
 # Without a usable ARI window, renew once the remaining validity drops below this percentage of the
@@ -54,6 +63,7 @@ args = ["--zone", "example.com"]
 timeout_secs = 60
 # One of parallel, keyed-by-zone or global-serial.
 concurrency = "keyed-by-zone"
+# Maximum time to wait until every authoritative name server serves a record, in seconds.
 propagation_timeout_secs = 300
 
 # Environment variables for the script. The child process starts with an empty environment that
@@ -89,8 +99,9 @@ api_token = "replace-me"
 #   endpoint = "route53.us-gov.amazonaws.com" and region = "us-gov-west-1". After a change, the
 #   provider waits until Route 53 has applied it on all of its name servers, for at most
 #   propagation_timeout_secs (default 120).
-# Every cloud kind also takes ttl, the TTL of the TXT records in seconds, and timeout_secs, the
-# timeout of one API request (default 30).
+# Every cloud kind also takes ttl, the TTL of the TXT records in seconds; timeout_secs, the timeout
+# of one API request (default 30); and propagation_timeout_secs, the maximum time to wait until
+# every authoritative name server serves a record (default 120).
 
 # Programs to run after a certificate was issued or renewed, for example to reload the web server
 # that uses it; with the mtc feature, also after an optional alternate chain of a certificate, such

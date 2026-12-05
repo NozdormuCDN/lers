@@ -22,6 +22,7 @@ use crate::config_subject::ConfigSubject;
 use crate::contact::Contact;
 use crate::deploy_hook::DeployHook;
 use crate::report;
+use crate::resolver_address::ResolverAddress;
 use crate::trust_args;
 
 const DEFAULT_CHECK_INTERVAL_SECS: NonZeroU64 = NonZeroU64::new(3600).unwrap();
@@ -72,6 +73,14 @@ pub(crate) struct DaemonSettings {
     /// tls-alpn-01.
     #[serde(default = "default_alpn_listen")]
     pub(crate) alpn_listen: SocketAddr,
+    /// Recursive resolvers that find where dns-01 records go and which name servers must serve
+    /// them; the system's resolvers if empty.
+    #[serde(default)]
+    pub(crate) dns_resolvers: Vec<ResolverAddress>,
+    /// Whether dns-01 waits until every authoritative name server serves a record before the CA
+    /// is asked to validate it.
+    #[serde(default = "default_dns_propagation_check")]
+    pub(crate) dns_propagation_check: bool,
 }
 
 /// `[renewal]`.
@@ -278,6 +287,12 @@ impl LersConfig {
             .then_some(self.daemon.alpn_listen)
     }
 
+    /// Whether a certificate uses dns-01.
+    pub(crate) fn uses_dns01(&self) -> bool {
+        self.certificates()
+            .any(|(_, certificate)| certificate.challenge == ChallengeKind::Dns01)
+    }
+
     /// Checks the files the configuration names: CA bundles must contain certificates, webroots
     /// must be directories and deploy hooks given by absolute path must exist. EAB key files are
     /// read only when an account is registered.
@@ -353,6 +368,20 @@ impl LersConfig {
                 "DNS provider        {} ({})",
                 provider.name, provider.kind
             )?;
+        }
+        if self.uses_dns01() {
+            let resolvers = if self.daemon.dns_resolvers.is_empty() {
+                "the system's".to_owned()
+            } else {
+                report::join(&self.daemon.dns_resolvers)
+            };
+            writeln!(out, "DNS resolvers       {resolvers}")?;
+            let check = if self.daemon.dns_propagation_check {
+                "wait for every authoritative name server"
+            } else {
+                "off"
+            };
+            writeln!(out, "Propagation check   {check}")?;
         }
         for hook in &self.deploy_hooks {
             writeln!(
@@ -694,6 +723,10 @@ fn default_http_listen() -> SocketAddr {
     DEFAULT_HTTP_LISTEN
 }
 
+fn default_dns_propagation_check() -> bool {
+    true
+}
+
 fn default_alpn_listen() -> SocketAddr {
     DEFAULT_ALPN_LISTEN
 }
@@ -756,6 +789,9 @@ kind = "memory"
         assert_eq!(config.daemon.check_interval(), Duration::from_secs(3600));
         assert_eq!(config.http01_listen(), Some(DEFAULT_HTTP_LISTEN));
         assert_eq!(config.tls_alpn01_listen(), Some(DEFAULT_ALPN_LISTEN));
+        assert!(config.uses_dns01());
+        assert_eq!(config.daemon.dns_resolvers, Vec::new());
+        assert!(config.daemon.dns_propagation_check);
         assert!(config.deploy_hook("reload-nginx").is_some());
         config.check_files(Path::new("example"))?;
         let mut summary = Vec::new();
@@ -770,6 +806,14 @@ kind = "memory"
             "{summary}"
         );
         assert!(
+            summary.contains("DNS resolvers       the system's\n"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Propagation check   wait for every authoritative name server\n"),
+            "{summary}"
+        );
+        assert!(
             !summary.contains("replace-me"),
             "summary must not print provider credentials"
         );
@@ -780,6 +824,8 @@ kind = "memory"
     fn defaults_apply_when_sections_are_omitted() -> Result<(), CliError> {
         let config = LersConfig::from_toml(MINIMAL).map_err(|issue| issue.at(Path::new("min")))?;
         assert_eq!(config.daemon.cleanup_timeout(), Duration::from_secs(120));
+        assert_eq!(config.daemon.dns_resolvers, Vec::new());
+        assert!(config.daemon.dns_propagation_check);
         assert_eq!(config.renewal.policy(), RenewalPolicy::default());
         assert_eq!(config.certificate_names().count(), 0);
         Ok(())
@@ -919,6 +965,39 @@ directory = "letsencrypt-staging"
             config.http01_listen().map(|address| address.to_string()),
             Some("127.0.0.1:8080".to_owned())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dns_resolvers_and_the_propagation_check_are_configurable() -> Result<(), Box<dyn Error>> {
+        let text = "[daemon]\nstorage = \"/x\"\n\
+                    dns_resolvers = [\"192.0.2.53\", \"[2001:db8::53]:5353\"]\n\
+                    dns_propagation_check = false\n\
+                    [[dns_provider]]\nname = \"lab\"\nkind = \"memory\"\n\
+                    [[tenant]]\nname = \"corp\"\ndirectory = \"pebble\"\n\
+                    [[tenant.certificate]]\nname = \"a\"\nsubjects = [\"a.example\"]\n\
+                    challenge = \"dns\"\ndns_provider = \"lab\"\n";
+        let config = LersConfig::from_toml(text).map_err(|issue| issue.at(Path::new("t")))?;
+        assert_eq!(
+            report::join(&config.daemon.dns_resolvers),
+            "192.0.2.53:53, [2001:db8::53]:5353"
+        );
+        assert!(!config.daemon.dns_propagation_check);
+        let mut summary = Vec::new();
+        config.describe(&mut summary)?;
+        let summary = String::from_utf8_lossy(&summary);
+        assert!(
+            summary.contains("DNS resolvers       192.0.2.53:53, [2001:db8::53]:5353\n"),
+            "{summary}"
+        );
+        assert!(summary.contains("Propagation check   off\n"), "{summary}");
+
+        let text = "[daemon]\nstorage = \"/x\"\ndns_resolvers = [\"dns.example.com\"]\n";
+        let Err(ConfigIssue::Syntax { line, message, .. }) = LersConfig::from_toml(text) else {
+            panic!("a host name is not a resolver address");
+        };
+        assert_eq!(line, 3);
+        assert!(message.contains("is not an IP address"), "{message}");
         Ok(())
     }
 

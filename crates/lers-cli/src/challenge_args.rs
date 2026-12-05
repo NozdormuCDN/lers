@@ -10,9 +10,10 @@ use lers_proto::{ChallengeType, SubjectId};
 use zeroize::Zeroizing;
 
 use crate::challenge_kind::{ChallengeKind, ChallengeMismatch};
-use crate::challenge_setup::{ChallengeMethod, DEFAULT_ALPN_LISTEN, DEFAULT_HTTP_LISTEN};
+use crate::challenge_setup::{self, ChallengeMethod, DEFAULT_ALPN_LISTEN, DEFAULT_HTTP_LISTEN};
 use crate::cli_error::CliError;
 use crate::lers_config::{self, ConfigIssue};
+use crate::resolver_address::ResolverAddress;
 
 /// How the CA's challenges are answered.
 #[derive(Debug, Args)]
@@ -49,6 +50,22 @@ pub(crate) struct ChallengeArgs {
     /// file: `<key>_file = "<path>"` sets `<key>` to the content of that file.
     #[arg(long, value_name = "FILE", requires = "dns_provider")]
     dns_config: Option<PathBuf>,
+    /// For dns-01, a recursive DNS resolver to ask instead of the system's; repeat the option for
+    /// more
+    ///
+    /// An IP address with an optional port (default 53), such as `192.0.2.53` or
+    /// `[2001:db8::53]:53`. lers asks it for the CNAME records of `_acme-challenge` names, to
+    /// publish each TXT record at the end of its CNAME chain, and for the zone and the
+    /// authoritative name servers of the record.
+    #[arg(long = "dns-resolver", value_name = "ADDRESS")]
+    dns_resolvers: Vec<ResolverAddress>,
+    /// For dns-01, ask the CA to validate as soon as the DNS provider has published the record
+    ///
+    /// By default, lers first waits until every authoritative name server of the zone serves the
+    /// record, for at most the provider's propagation timeout. It asks the name servers directly,
+    /// on port 53.
+    #[arg(long)]
+    dns_skip_propagation_check: bool,
 }
 
 impl ChallengeArgs {
@@ -71,6 +88,16 @@ impl ChallengeArgs {
                 ChallengeKind::Dns01,
                 self.dns_provider.is_some(),
             ),
+            (
+                "--dns-resolver",
+                ChallengeKind::Dns01,
+                !self.dns_resolvers.is_empty(),
+            ),
+            (
+                "--dns-skip-propagation-check",
+                ChallengeKind::Dns01,
+                self.dns_skip_propagation_check,
+            ),
         ];
         for (option, applies_to, given) in options {
             self.challenge.check_option(option, applies_to, given)?;
@@ -87,7 +114,7 @@ impl ChallengeArgs {
     }
 
     /// Builds the challenge method: checks that the webroot exists, or builds the DNS provider
-    /// from its configuration file.
+    /// from its configuration file and the zone locator.
     pub(crate) fn method(&self) -> Result<ChallengeMethod, CliError> {
         Ok(match self.challenge {
             ChallengeKind::Http01 => match &self.webroot {
@@ -112,7 +139,11 @@ impl ChallengeArgs {
                             option: "--dns-provider",
                             challenge: ChallengeType::Dns01,
                         })?;
-                ChallengeMethod::Dns(dns_provider(kind, self.dns_config.as_deref())?)
+                ChallengeMethod::Dns {
+                    provider: dns_provider(kind, self.dns_config.as_deref())?,
+                    zone_locator: challenge_setup::zone_locator(&self.dns_resolvers)?,
+                    check_propagation: !self.dns_skip_propagation_check,
+                }
             }
         })
     }

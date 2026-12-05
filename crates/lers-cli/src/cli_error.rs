@@ -102,6 +102,17 @@ pub(crate) enum CliError {
         help: Option<&'static str>,
     },
 
+    /// The resolver that finds where dns-01 records go cannot be set up.
+    #[error("cannot set up the DNS resolver for dns-01")]
+    #[diagnostic(
+        code(lers::dns::resolver),
+        help(
+            "name the recursive resolvers: `--dns-resolver` on the command line, `dns_resolvers` \
+             in the configuration file"
+        )
+    )]
+    DnsResolver(#[source] DnsError),
+
     /// The challenge type does not fit the certificate subjects or an option.
     #[error(transparent)]
     #[diagnostic(code(lers::challenge::mismatch))]
