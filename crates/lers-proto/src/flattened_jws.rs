@@ -6,7 +6,8 @@ use url::Url;
 use crate::jwk::Jwk;
 use crate::replay_nonce::ReplayNonce;
 
-/// JWS signature algorithms allowed by ACME (RFC 8555 §6.2), plus HS256 for EAB.
+/// JWS signature algorithms allowed by ACME (RFC 8555 §6.2), including ML-DSA (RFC 9964), plus
+/// HS256 for EAB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum JwsAlgorithm {
@@ -22,6 +23,15 @@ pub enum JwsAlgorithm {
     /// RSASSA-PKCS1-v1_5 + SHA-256.
     #[serde(rename = "RS256")]
     Rs256,
+    /// ML-DSA-44 (FIPS 204, RFC 9964).
+    #[serde(rename = "ML-DSA-44")]
+    MlDsa44,
+    /// ML-DSA-65 (FIPS 204, RFC 9964).
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204, RFC 9964).
+    #[serde(rename = "ML-DSA-87")]
+    MlDsa87,
     /// HMAC-SHA256, used only for External Account Binding (EAB).
     #[serde(rename = "HS256")]
     Hs256,
