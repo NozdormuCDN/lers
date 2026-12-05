@@ -31,7 +31,7 @@ deploy hooks.
 
 | Crate | Purpose |
 |---|---|
-| `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI) |
+| `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI); certificate properties and trust anchor IDs with the `mtc` feature |
 | `lers-http` | `HttpTransport` trait and the default `ReqwestTransport` (reqwest + rustls on aws-lc-rs), shared by the ACME client and the DNS providers |
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates; ML-DSA certificate keys with the `ml-dsa` feature |
 | `lers-dns` | `DnsProvider` trait, provider registry and zone discovery; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
@@ -117,6 +117,7 @@ cargo clippy -p lers-dns --all-targets --no-default-features --features provider
 cargo clippy -p lers-dns --all-targets --no-default-features --features provider-route53 -- -D warnings
 cargo clippy -p lers-crypto --all-targets -- -D warnings
 cargo clippy -p lers-cli --all-targets -- -D warnings
+cargo clippy -p lers-proto --all-targets -- -D warnings
 cargo test --workspace --all-features      # on Linux and macOS
 cargo run --bin lers -- --help
 cargo run --bin lers -- daemon --help

@@ -53,10 +53,11 @@ jobs:
           cargo clippy -p lers-dns --all-targets --no-default-features --features provider-alidns -- -D warnings
           cargo clippy -p lers-dns --all-targets --no-default-features --features provider-dnspod -- -D warnings
           cargo clippy -p lers-dns --all-targets --no-default-features --features provider-route53 -- -D warnings
-      - name: Without the ml-dsa feature
+      - name: Without the ml-dsa and mtc features
         run: |
           cargo clippy -p lers-crypto --all-targets -- -D warnings
           cargo clippy -p lers-cli --all-targets -- -D warnings
+          cargo clippy -p lers-proto --all-targets -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
