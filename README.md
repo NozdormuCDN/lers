@@ -36,9 +36,9 @@ deploy hooks.
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates; ML-DSA certificate keys with the `ml-dsa` feature |
 | `lers-dns` | `DnsProvider` trait, provider registry and zone discovery; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
-| `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore` |
-| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload; Merkle Tree Certificate downloads with the `mtc` feature |
-| `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands |
+| `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore`; certificate properties, optional alternate chains and PEM credential lists with the `mtc` feature |
+| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload; Merkle Tree Certificate downloads, including the landmark-relative certificate, with the `mtc` feature |
+| `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands; Merkle Tree Certificates with the `mtc` feature |
 
 The CLI configuration format is documented in [`examples/lers.example.toml`](examples/lers.example.toml).
 The CLI and `FsStore` support Unix only, because they rely on POSIX permission bits, atomic
@@ -102,21 +102,41 @@ in RFC 9881; none of them involves a CA.
 
 ## Merkle Tree Certificates
 
-With the `mtc` cargo feature of `lers-core`, which also turns on `mtc` in `lers-proto`,
-certificate downloads ask for the `application/pem-certificate-chain-with-properties` format of
-draft-ietf-tls-trust-anchor-ids-08, in which CAs deliver Merkle Tree Certificates
-(draft-ietf-plants-merkle-tree-certs-09), and still accept a plain PEM chain from CAs that do not
-offer it. `IssuedCertificate` then holds the certificate properties that came with the chain, such
-as the trust anchor ID that a TLS server matches against the trust anchors a client asks for, and
-the URLs that the CA links with `rel="acme-optional-alternate"`, such as that of the
-landmark-relative certificate.
+With the `mtc` cargo feature of `lers-core`, which also turns on `mtc` in `lers-proto` and
+`lers-storage`, certificate downloads ask for the
+`application/pem-certificate-chain-with-properties` format of draft-ietf-tls-trust-anchor-ids-08,
+in which CAs deliver Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs-09), and still
+accept a plain PEM chain from CAs that do not offer it. `IssuedCertificate` then holds the
+certificate properties that came with the chain, such as the trust anchor ID that a TLS server
+matches against the trust anchors a client asks for, and the URLs that the CA links with
+`rel="acme-optional-alternate"`, such as that of the landmark-relative certificate.
 
 Issuance does not wait for an optional alternate chain. `AcmeClient::download_optional_alternate`
 fetches one when asked: while the CA answers HTTP 202, it returns `OptionalAlternate::Pending` with
 the CA's `Retry-After`, and it accepts the chain only if its certificate has the same public key,
 subject and subject alternative names as the order's certificate. A failure there does not affect
-the order's certificate. The feature is off by default, and the CLI does not use it yet. Its tests
-run against a mock CA and the examples in the drafts.
+the order's certificate.
+
+With `mtc` in `lers-storage`, a `CertificateBundle` keeps the certificate properties and the
+optional alternate chains, downloaded or not, and `FsStore` saves them beside `fullchain.pem`,
+which stays the standalone certificate: `credentials.pem` is a PEM credential list
+(draft-ietf-tls-trust-anchor-ids-08 §7.5) of every certification path with its properties, the
+standalone certificate first, for TLS servers that pick the path a client asks for, and
+`alternates.json` lists the URLs of the optional alternate chains and which of them are
+downloaded. Each check of the `Renewer` also downloads the certificate's optional alternate
+chains that are due, such as the landmark-relative certificate once the CA's next landmark makes
+it available, until the certificate expires. While the CA answers HTTP 202, it asks again when the
+CA's `Retry-After` says, kept between one minute and one day, or after 15 minutes without it, and
+it backs off after errors. Each download saves a new version of the certificate and runs its
+deploy hook; `CertWatch` keeps serving the standalone certificate, because choosing between the
+two forms for each client takes trust anchor IDs, which rustls does not support yet.
+
+The `mtc` feature of `lers-cli` turns all of this on for `cert issue`, `cert renew`, which
+downloads the due optional alternate chains of the certificates it does not renew, and the
+daemon. Deploy hooks then also receive `LERS_CREDENTIALS_PATH`, and `cert inspect` shows the CA,
+the log entry, the subtree and the cosigners of a Merkle Tree Certificate and, from storage, its
+trust anchor IDs, its optional alternate chains and its credential list. The features are off by
+default. Their tests run against a mock CA and the examples in the drafts.
 
 ## Development gates
 
@@ -167,10 +187,10 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 
 ## Roadmap
 
-- The rest of Merkle Tree Certificate support: keeping the standalone and landmark-relative
-  certificates side by side in storage, fetching the landmark-relative certificate in the
-  `Renewer` and the daemon once the CA has it while `CertWatch` keeps serving the standalone one,
-  showing MTC details in `cert inspect`, and a check against a live CA. Let's Encrypt aims to make
+- The rest of Merkle Tree Certificate support: a check against a live CA; optionally waiting for
+  the landmark-relative certificate of a renewed certificate before deploying it, while the
+  previous certificate remains valid (draft-ietf-plants-merkle-tree-certs-09 §9.1); and serving
+  each client the form it trusts, once rustls supports trust anchor IDs. Let's Encrypt aims to make
   MTCs generally available in early February 2027.
 - Waiting until a DNS-01 record is visible on the authoritative name servers of its zone before
   the CA is asked to validate it. Today only the Route 53 provider waits, until Route 53 reports
