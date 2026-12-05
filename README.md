@@ -157,6 +157,7 @@ cargo clippy -p lers-crypto --all-targets -- -D warnings
 cargo clippy -p lers-cli --all-targets -- -D warnings
 cargo clippy -p lers-proto --all-targets -- -D warnings
 cargo clippy -p lers-core --all-targets -- -D warnings
+cargo clippy -p lers-storage --all-targets -- -D warnings
 cargo test --workspace --all-features      # on Linux and macOS
 cargo run --bin lers -- --help
 cargo run --bin lers -- daemon --help
