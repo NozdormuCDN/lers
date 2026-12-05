@@ -77,4 +77,12 @@ pub enum ProtoError {
         /// Reason for the rejection.
         reason: &'static str,
     },
+    /// The proof of a Merkle Tree Certificate is malformed
+    /// (draft-ietf-plants-merkle-tree-certs-09 §6.2).
+    #[cfg(feature = "mtc")]
+    #[error("invalid Merkle Tree Certificate proof: {reason}")]
+    InvalidMtcProof {
+        /// Reason for the rejection.
+        reason: &'static str,
+    },
 }

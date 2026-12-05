@@ -15,7 +15,8 @@
 //! its `application/pem-certificate-chain-with-properties` format, in which CAs deliver Merkle
 //! Tree Certificates (draft-ietf-plants-merkle-tree-certs-09): `TrustAnchorId`,
 //! `TrustAnchorIdPattern`, `CertificatePropertyList`, `CertificatePath` and
-//! `PemCredentialList`.
+//! `PemCredentialList`. `MtcProof` parses the proof that a Merkle Tree Certificate carries as its
+//! signature value.
 
 pub mod base64url;
 
@@ -39,6 +40,8 @@ mod fqdn;
 mod jwk;
 mod jwk_thumbprint;
 mod key_authorization;
+#[cfg(feature = "mtc")]
+mod mtc_proof;
 mod order;
 mod problem_details;
 mod proto_error;
@@ -46,6 +49,8 @@ mod renewal_info;
 mod replay_nonce;
 mod revocation;
 mod subject_id;
+#[cfg(feature = "mtc")]
+mod tls_reader;
 #[cfg(feature = "mtc")]
 mod trust_anchor_id;
 #[cfg(feature = "mtc")]
@@ -69,6 +74,8 @@ pub use fqdn::Fqdn;
 pub use jwk::{EcCurve, Jwk};
 pub use jwk_thumbprint::JwkThumbprint;
 pub use key_authorization::KeyAuthorization;
+#[cfg(feature = "mtc")]
+pub use mtc_proof::{Cosignature, MtcProof};
 pub use order::{FinalizeOrder, NewOrder, Order, OrderStatus};
 pub use problem_details::{ProblemDetails, Subproblem};
 pub use proto_error::ProtoError;
