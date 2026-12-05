@@ -35,6 +35,13 @@ use url::Url;
 type TestResult = Result<(), BoxError>;
 
 const REPLAY_NONCE: HeaderName = HeaderName::from_static("replay-nonce");
+/// `Accept` header of certificate downloads, which also ask for certificate properties with the
+/// `mtc` feature (draft-ietf-tls-trust-anchor-ids-08 §7.4).
+const CERTIFICATE_ACCEPT: &str = if cfg!(feature = "mtc") {
+    "application/pem-certificate-chain-with-properties, application/pem-certificate-chain;q=0.5"
+} else {
+    "application/pem-certificate-chain"
+};
 const DIRECTORY_URL: &str = "https://ca.test/directory";
 const NEW_NONCE: &str = "https://ca.test/acme/new-nonce";
 const NEW_ACCOUNT: &str = "https://ca.test/acme/new-account";
@@ -928,10 +935,7 @@ async fn typestate_order_flow_reaches_valid_and_downloads_the_chain() -> TestRes
     );
     assert_eq!(decoded[6].payload_json(), json!({ "csr": csr_b64 }));
     assert_eq!(decoded[8].payload, b"");
-    assert_eq!(
-        posts[8].headers[ACCEPT],
-        "application/pem-certificate-chain"
-    );
+    assert_eq!(posts[8].headers[ACCEPT], CERTIFICATE_ACCEPT);
     Ok(())
 }
 

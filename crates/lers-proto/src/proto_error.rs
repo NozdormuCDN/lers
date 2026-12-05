@@ -48,4 +48,33 @@ pub enum ProtoError {
         /// Original input.
         input: String,
     },
+    /// A trust anchor ID is malformed (draft-ietf-tls-trust-anchor-ids-08 §4).
+    #[cfg(feature = "mtc")]
+    #[error("invalid trust anchor ID: {reason}")]
+    InvalidTrustAnchorId {
+        /// Reason for the rejection.
+        reason: &'static str,
+    },
+    /// A trust anchor ID pattern is malformed (draft-ietf-tls-trust-anchor-ids-08 §5.3.1).
+    #[cfg(feature = "mtc")]
+    #[error("invalid trust anchor ID pattern: {reason}")]
+    InvalidTrustAnchorIdPattern {
+        /// Reason for the rejection.
+        reason: &'static str,
+    },
+    /// A certificate property list is malformed (draft-ietf-tls-trust-anchor-ids-08 §7).
+    #[cfg(feature = "mtc")]
+    #[error("invalid certificate property list: {reason}")]
+    InvalidCertificateProperties {
+        /// Reason for the rejection.
+        reason: &'static str,
+    },
+    /// A certification path in the `application/pem-certificate-chain-with-properties` format is
+    /// malformed (draft-ietf-tls-trust-anchor-ids-08 §7.3).
+    #[cfg(feature = "mtc")]
+    #[error("invalid PEM certification path: {reason}")]
+    InvalidCertificatePath {
+        /// Reason for the rejection.
+        reason: &'static str,
+    },
 }

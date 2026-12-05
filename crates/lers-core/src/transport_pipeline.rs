@@ -6,6 +6,8 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use lers_crypto::AcmeSigner;
 use lers_http::{HttpError, HttpTransport};
 use lers_proto::{AcmeErrorCode, Directory, FlattenedJws, ProblemDetails, ReplayNonce, base64url};
+#[cfg(feature = "mtc")]
+use lers_proto::{CertificatePath, CertificatePropertyList};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
@@ -17,8 +19,21 @@ use crate::retry_policy::RetryPolicy;
 
 const REPLAY_NONCE: HeaderName = HeaderName::from_static("replay-nonce");
 const JOSE_JSON: &str = "application/jose+json";
-/// Media type of a certificate chain (RFC 8555 §7.4.2).
-pub(crate) const PEM_CERTIFICATE_CHAIN: &str = "application/pem-certificate-chain";
+/// `Accept` header of certificate downloads: the media type of a certificate chain (RFC 8555
+/// §7.4.2).
+#[cfg(not(feature = "mtc"))]
+pub(crate) const CERTIFICATE_ACCEPT: &str = "application/pem-certificate-chain";
+/// `Accept` header of certificate downloads: a certificate chain with its certificate properties,
+/// which draft-ietf-plants-merkle-tree-certs-09 §9.2 asks clients that support Merkle Tree
+/// Certificates to request, or else a plain certificate chain (RFC 8555 §7.4.2).
+#[cfg(feature = "mtc")]
+pub(crate) const CERTIFICATE_ACCEPT: &str =
+    "application/pem-certificate-chain-with-properties, application/pem-certificate-chain;q=0.5";
+/// Media type of a certificate chain with its certificate properties
+/// (draft-ietf-tls-trust-anchor-ids-08 §7.3).
+#[cfg(feature = "mtc")]
+const PEM_CERTIFICATE_CHAIN_WITH_PROPERTIES: &str =
+    "application/pem-certificate-chain-with-properties";
 /// Number of characters of an unexpected response body kept in the error message.
 const MAX_DIAGNOSTIC_CHARS: usize = 2048;
 
@@ -171,6 +186,27 @@ impl AcmeResponse {
     /// Returns [`CoreError::InvalidCertificateChain`] if the body is not valid UTF-8.
     pub fn into_pem_chain(self) -> Result<String, CoreError> {
         String::from_utf8(self.body).map_err(|_| CoreError::InvalidCertificateChain)
+    }
+
+    /// Returns the response body as a PEM certificate chain, together with the certificate
+    /// properties that came with it.
+    ///
+    /// A body of the `application/pem-certificate-chain-with-properties` type is parsed, and its
+    /// certificates are returned as a plain chain; any other body is returned as it is, without
+    /// properties.
+    #[cfg(feature = "mtc")]
+    pub(crate) fn into_certificate_chain(
+        self,
+    ) -> Result<(String, Option<CertificatePropertyList>), CoreError> {
+        let with_properties = media_type(&self.headers).is_some_and(|media_type| {
+            media_type.eq_ignore_ascii_case(PEM_CERTIFICATE_CHAIN_WITH_PROPERTIES)
+        });
+        let text = self.into_pem_chain()?;
+        if !with_properties {
+            return Ok((text, None));
+        }
+        let path = CertificatePath::from_pem(&text)?;
+        Ok((path.chain_pem(), Some(path.properties().clone())))
     }
 }
 
@@ -417,17 +453,19 @@ fn classify(response: Response<Vec<u8>>) -> Result<AcmeResponse, CoreError> {
 }
 
 fn is_problem_json(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            let media_type = value
-                .split_once(';')
-                .map_or(value, |(media_type, _)| media_type);
-            let media_type = media_type.trim();
-            media_type.eq_ignore_ascii_case("application/problem+json")
-                || media_type.eq_ignore_ascii_case("application/json")
-        })
+    media_type(headers).is_some_and(|media_type| {
+        media_type.eq_ignore_ascii_case("application/problem+json")
+            || media_type.eq_ignore_ascii_case("application/json")
+    })
+}
+
+/// Returns the media type of the `Content-Type` header, without its parameters.
+fn media_type(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(CONTENT_TYPE)?.to_str().ok()?;
+    let media_type = value
+        .split_once(';')
+        .map_or(value, |(media_type, _)| media_type);
+    Some(media_type.trim())
 }
 
 /// Lossily decodes an unexpected response body as UTF-8 and truncates it, for diagnostics only.

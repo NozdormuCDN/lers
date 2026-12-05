@@ -3,13 +3,14 @@
 //! The issuer works on authorizations concurrently, so [`MockCa`] answers each request by method
 //! and URL from its current state instead of following a fixed script. Most tests run on Tokio's
 //! paused clock, so polling delays take no real time while their virtual length is still checked.
+//! With the `mtc` feature, the server can also act as a Merkle Tree Certificates CA.
 
 use std::collections::BTreeMap;
 use std::future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use http::header::{CONTENT_TYPE, HeaderName, LINK, LOCATION, RETRY_AFTER};
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, LINK, LOCATION, RETRY_AFTER};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use lers_core::{
     AcmeClient, BoxError, HttpError, HttpTransport, IssueError, IssueEvent, IssueOptions,
@@ -32,6 +33,13 @@ type TestResult = Result<(), BoxError>;
 const BASE: &str = "https://ca.test";
 const REPLAY_NONCE: HeaderName = HeaderName::from_static("replay-nonce");
 const TOKEN: &str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+/// `Accept` header of certificate downloads, which also ask for certificate properties with the
+/// `mtc` feature (draft-ietf-tls-trust-anchor-ids-08 §7.4).
+const CERTIFICATE_ACCEPT: &str = if cfg!(feature = "mtc") {
+    "application/pem-certificate-chain-with-properties, application/pem-certificate-chain;q=0.5"
+} else {
+    "application/pem-certificate-chain"
+};
 
 // ---------------------------------------------------------------------------
 // Mock CA
@@ -61,11 +69,13 @@ struct MockAuthorization {
     retry_after: Option<u64>,
 }
 
-/// A request the CA received, with the decoded JWS payload of a POST (`None` for POST-as-GET).
+/// A request the CA received: its `Accept` header and the decoded JWS payload of a POST (`None`
+/// for POST-as-GET).
 #[derive(Clone, Debug)]
 struct Logged {
     method: Method,
     path: String,
+    accept: Option<String>,
     payload: Option<Value>,
 }
 
@@ -81,6 +91,8 @@ struct CaState {
     reject_replaces_once: bool,
     default_chain: String,
     alternate_chain: String,
+    #[cfg(feature = "mtc")]
+    mtc: Option<merkle_tree_certificates::MtcResources>,
     log: Vec<Logged>,
 }
 
@@ -101,6 +113,8 @@ impl MockCa {
             reject_replaces_once: false,
             default_chain: chains.default.clone(),
             alternate_chain: chains.alternate.clone(),
+            #[cfg(feature = "mtc")]
+            mtc: None,
             log: Vec::new(),
         })))
     }
@@ -209,6 +223,11 @@ impl MockCa {
         state.log.push(Logged {
             method: method.clone(),
             path: path.clone(),
+            accept: request
+                .headers()
+                .get(ACCEPT)
+                .and_then(|accept| accept.to_str().ok())
+                .map(str::to_owned),
             payload: payload.clone(),
         });
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -226,13 +245,21 @@ impl MockCa {
                 _ => state.poll_authorization(id),
             },
             (Method::POST, ["chall", id, kind]) => state.answer_challenge(id, kind),
-            (Method::POST, ["cert", "1"]) => reply(StatusCode::OK)
-                .header(LINK, &format!("<{BASE}/directory>;rel=\"index\""))
-                .header(LINK, "</cert/1/alt>;rel=\"alternate\"")
-                .pem(&state.default_chain),
+            (Method::POST, ["cert", "1"]) => {
+                #[cfg(feature = "mtc")]
+                if let Some(mtc) = &state.mtc {
+                    return mtc.certificate(request);
+                }
+                reply(StatusCode::OK)
+                    .header(LINK, &format!("<{BASE}/directory>;rel=\"index\""))
+                    .header(LINK, "</cert/1/alt>;rel=\"alternate\"")
+                    .pem(&state.default_chain)
+            }
             (Method::POST, ["cert", "1", "alt"]) => {
                 reply(StatusCode::OK).pem(&state.alternate_chain)
             }
+            #[cfg(feature = "mtc")]
+            (Method::POST, ["cert", "1", "landmark"]) => state.landmark(),
             _ => problem(StatusCode::NOT_FOUND, "malformed", "no such resource"),
         }
     }
@@ -787,6 +814,12 @@ async fn reuses_valid_authorizations_and_honors_retry_after() -> TestResult {
         1
     );
     assert_eq!(harness.ca.deactivated(), Vec::<&str>::new());
+    assert_eq!(
+        harness.ca.requests(&Method::POST, "/cert/1")[0]
+            .accept
+            .as_deref(),
+        Some(CERTIFICATE_ACCEPT)
+    );
 
     assert_eq!(issued.chain_pem, chains.default);
     assert_eq!(issued.order_url.as_str(), "https://ca.test/order/1");
@@ -1165,4 +1198,515 @@ async fn preferred_chains_are_matched_by_the_top_issuer() -> TestResult {
     assert_eq!(result?.chain_pem, chains.default);
     assert!(events.contains(&"preferred chain unavailable Nobody".to_owned()));
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Merkle Tree Certificates
+// ---------------------------------------------------------------------------
+
+/// The mock CA as a Merkle Tree Certificates CA (draft-ietf-plants-merkle-tree-certs-09): it
+/// serves a standalone certificate with certificate properties and links the landmark-relative
+/// form of the certificate as an optional alternate chain.
+///
+/// The certificates follow the example of §8.2.1: CA 32473.100 issues them in entry 1234 of its
+/// log 8, and landmark 42 covers that entry.
+#[cfg(feature = "mtc")]
+mod merkle_tree_certificates {
+    use std::collections::VecDeque;
+
+    use lers_core::{CoreError, IssuedCertificate, OptionalAlternate, RetryAfter};
+    use lers_proto::{CertificatePath, CertificatePropertyList};
+    use rcgen::PublicKeyData as _;
+
+    use super::*;
+
+    /// Media type of a certificate chain with certificate properties
+    /// (draft-ietf-tls-trust-anchor-ids-08 §7.3).
+    const WITH_PROPERTIES: &str = "application/pem-certificate-chain-with-properties";
+
+    /// Trust anchor ID 32473.100, the CA ID, in binary.
+    const CA_ID: &[u8] = &[0x81, 0xfd, 0x59, 0x64];
+    /// Trust anchor ID 32473.100.1.8.42 of landmark 42 of log 8 (§8.2), in binary.
+    const LANDMARK_ID: &[u8] = &[0x81, 0xfd, 0x59, 0x64, 0x01, 0x08, 0x2a];
+
+    /// Properties and proof of one form of a Merkle Tree Certificate.
+    struct Form {
+        /// The `trust_anchor_id` property.
+        trust_anchor_id: &'static [u8],
+        /// The pattern of the `trust_anchor_groups` property.
+        group: &'static [u8],
+        /// A placeholder for the `MTCProof`, which lers does not verify.
+        proof: &'static [u8],
+    }
+
+    /// A standalone certificate: identified by the CA ID and contained in the landmark groups
+    /// 32473.100.2.{0-}.{0-} (§8.2.1).
+    const STANDALONE: Form = Form {
+        trust_anchor_id: CA_ID,
+        group: &[
+            0x81, 0xfd, 0x59, 0x81, 0xfd, 0x59, 0x64, 0x64, 0x02, 0x02, 0x00, 0x80, 0x00, 0x80,
+        ],
+        proof: b"standalone proof",
+    };
+
+    /// A landmark-relative certificate: identified by its landmark and contained in the landmark
+    /// groups 32473.100.2.8.{42-} (§8.2.1).
+    const LANDMARK_RELATIVE: Form = Form {
+        trust_anchor_id: LANDMARK_ID,
+        group: &[
+            0x81, 0xfd, 0x59, 0x81, 0xfd, 0x59, 0x64, 0x64, 0x02, 0x02, 0x08, 0x08, 0x2a, 0x80,
+        ],
+        proof: b"landmark-relative proof",
+    };
+
+    /// DER contents of the serial number of entry 1234 of log 8, (8 << 48) | 1234 (§6.2).
+    const SERIAL: &[u8] = &[0x08, 0x00, 0x00, 0x00, 0x00, 0x04, 0xd2];
+    /// `id-alg-mtcProof` (1.3.6.1.5.5.7.6.67), the signature algorithm of both forms (§6.2).
+    const ID_ALG_MTC_PROOF: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x43];
+    /// `id-rdna-trustAnchorID` (1.3.6.1.5.5.7.25.3), the attribute of a name that is a trust
+    /// anchor ID (draft-ietf-tls-trust-anchor-ids-08 §4.1).
+    const ID_RDNA_TRUST_ANCHOR_ID: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x03];
+    /// `id-ce-subjectAltName` (2.5.29.17).
+    const ID_CE_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+
+    // DER tags (X.690).
+    const BOOLEAN: u8 = 0x01;
+    const INTEGER: u8 = 0x02;
+    const BIT_STRING: u8 = 0x03;
+    const OCTET_STRING: u8 = 0x04;
+    const OBJECT_IDENTIFIER: u8 = 0x06;
+    const RELATIVE_OID: u8 = 0x0d;
+    const UTC_TIME: u8 = 0x17;
+    const SEQUENCE: u8 = 0x30;
+    const SET: u8 = 0x31;
+    /// `[2] IMPLICIT`: the `dNSName` choice of `GeneralName`.
+    const DNS_NAME: u8 = 0x82;
+    /// `[0] EXPLICIT`: the version of a `TBSCertificate`.
+    const VERSION: u8 = 0xa0;
+    /// `[3] EXPLICIT`: the extensions of a `TBSCertificate`.
+    const EXTENSIONS: u8 = 0xa3;
+
+    /// The certificate resources of the order.
+    #[derive(Debug)]
+    pub(super) struct MtcResources {
+        /// The standalone certificate, with its certificate properties.
+        standalone: CertificatePath,
+        /// Answers to requests for the landmark-relative certificate, in order.
+        landmark: VecDeque<Landmark>,
+    }
+
+    /// An answer to a request for the landmark-relative certificate.
+    #[derive(Debug)]
+    enum Landmark {
+        /// HTTP 202 (Accepted), with `Retry-After: seconds` if given: the CA has not reached the
+        /// landmark yet.
+        NotYet(Option<u64>),
+        /// The certificate, with its certificate properties.
+        Ready(CertificatePath),
+        /// A `serverInternal` problem with this status.
+        Failure(StatusCode),
+    }
+
+    impl MockCa {
+        /// Makes the CA issue `standalone` and answer requests for the landmark-relative
+        /// certificate with `landmark`, in order, and with HTTP 404 once they run out.
+        fn mtc(
+            self,
+            standalone: CertificatePath,
+            landmark: impl IntoIterator<Item = Landmark>,
+        ) -> Self {
+            self.state().mtc = Some(MtcResources {
+                standalone,
+                landmark: landmark.into_iter().collect(),
+            });
+            self
+        }
+    }
+
+    impl MtcResources {
+        /// Answers a certificate download with the standalone certificate, with its certificate
+        /// properties if the request asks for them, and links the landmark-relative certificate
+        /// as an optional alternate chain (§9.1).
+        pub(super) fn certificate(&self, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+            let response = reply(StatusCode::OK)
+                .header(LINK, &format!("<{BASE}/directory>;rel=\"index\""))
+                .header(LINK, "</cert/1/landmark>;rel=\"acme-optional-alternate\"");
+            if accepts_properties(request) {
+                response.body(WITH_PROPERTIES, self.standalone.to_pem().into_bytes())
+            } else {
+                response.pem(&self.standalone.chain_pem())
+            }
+        }
+    }
+
+    impl CaState {
+        /// Answers a request for the landmark-relative certificate with the next answer.
+        pub(super) fn landmark(&mut self) -> Response<Vec<u8>> {
+            match self.mtc.as_mut().and_then(|mtc| mtc.landmark.pop_front()) {
+                Some(Landmark::NotYet(retry_after)) => {
+                    let mut response = reply(StatusCode::ACCEPTED);
+                    if let Some(seconds) = retry_after {
+                        response = response.header(RETRY_AFTER, &seconds.to_string());
+                    }
+                    response.empty()
+                }
+                Some(Landmark::Ready(path)) => {
+                    reply(StatusCode::OK).body(WITH_PROPERTIES, path.to_pem().into_bytes())
+                }
+                Some(Landmark::Failure(status)) => {
+                    problem(status, "serverInternal", "the landmark is not available")
+                }
+                None => problem(StatusCode::NOT_FOUND, "malformed", "no such resource"),
+            }
+        }
+    }
+
+    /// Returns whether the `Accept` header of a request lists certificate chains with
+    /// certificate properties.
+    fn accepts_properties(request: &Request<Vec<u8>>) -> bool {
+        request
+            .headers()
+            .get(ACCEPT)
+            .and_then(|accept| accept.to_str().ok())
+            .is_some_and(|accept| {
+                accept
+                    .split(',')
+                    .any(|range| range.split(';').next().map(str::trim) == Some(WITH_PROPERTIES))
+            })
+    }
+
+    /// Returns one form of a Merkle Tree Certificate for `spki` and `dns_name`, with the
+    /// certificate properties of the form.
+    fn mtc_path(form: &Form, spki: &[u8], dns_name: &str) -> Result<CertificatePath, BoxError> {
+        let properties = property_list(form.trust_anchor_id, form.group)?;
+        let certificate = mtc_certificate(spki, dns_name, form.proof)?;
+        Ok(CertificatePath::new(
+            CertificatePropertyList::from_bytes(&properties)?,
+            vec![certificate],
+        )?)
+    }
+
+    /// Encodes a certificate property list (draft-ietf-tls-trust-anchor-ids-08 §7) with a
+    /// `trust_anchor_id` property and a `trust_anchor_groups` property of one pattern.
+    fn property_list(trust_anchor_id: &[u8], group: &[u8]) -> Result<Vec<u8>, BoxError> {
+        let mut groups = u16::try_from(group.len() + 1)?.to_be_bytes().to_vec();
+        groups.push(u8::try_from(group.len())?);
+        groups.extend_from_slice(group);
+        let mut properties = Vec::new();
+        for (property_type, data) in [(0_u16, trust_anchor_id), (1, groups.as_slice())] {
+            properties.extend(property_type.to_be_bytes());
+            properties.extend(u16::try_from(data.len())?.to_be_bytes());
+            properties.extend_from_slice(data);
+        }
+        let mut list = u16::try_from(properties.len())?.to_be_bytes().to_vec();
+        list.extend(properties);
+        Ok(list)
+    }
+
+    /// Encodes a Merkle Tree Certificate (§6.2) with `proof` as its signature value. Its issuer
+    /// is the CA ID as a distinguished name, its subject is empty, and a critical
+    /// `subjectAltName` extension holds `dns_name`.
+    fn mtc_certificate(spki: &[u8], dns_name: &str, proof: &[u8]) -> Result<Vec<u8>, BoxError> {
+        let algorithm = tlv(SEQUENCE, &tlv(OBJECT_IDENTIFIER, ID_ALG_MTC_PROOF)?)?;
+        let attribute = [
+            tlv(OBJECT_IDENTIFIER, ID_RDNA_TRUST_ANCHOR_ID)?,
+            tlv(RELATIVE_OID, CA_ID)?,
+        ]
+        .concat();
+        let validity = [
+            tlv(UTC_TIME, b"261205000000Z")?,
+            tlv(UTC_TIME, b"261212000000Z")?,
+        ]
+        .concat();
+        let names = tlv(SEQUENCE, &tlv(DNS_NAME, dns_name.as_bytes())?)?;
+        let extension = [
+            tlv(OBJECT_IDENTIFIER, ID_CE_SUBJECT_ALT_NAME)?,
+            tlv(BOOLEAN, &[0xff])?,
+            tlv(OCTET_STRING, &names)?,
+        ]
+        .concat();
+        let tbs = [
+            tlv(VERSION, &tlv(INTEGER, &[2])?)?,
+            tlv(INTEGER, SERIAL)?,
+            algorithm.clone(),
+            tlv(SEQUENCE, &tlv(SET, &tlv(SEQUENCE, &attribute)?)?)?,
+            tlv(SEQUENCE, &validity)?,
+            tlv(SEQUENCE, &[])?,
+            spki.to_vec(),
+            tlv(EXTENSIONS, &tlv(SEQUENCE, &tlv(SEQUENCE, &extension)?)?)?,
+        ]
+        .concat();
+        // The signature value is a BIT STRING without unused bits.
+        let signature = [[0].as_slice(), proof].concat();
+        tlv(
+            SEQUENCE,
+            &[
+                tlv(SEQUENCE, &tbs)?,
+                algorithm,
+                tlv(BIT_STRING, &signature)?,
+            ]
+            .concat(),
+        )
+    }
+
+    /// Encodes a DER value of up to 65535 bytes.
+    fn tlv(tag: u8, contents: &[u8]) -> Result<Vec<u8>, BoxError> {
+        let len = u16::try_from(contents.len())?;
+        let mut encoded = vec![tag];
+        match u8::try_from(len) {
+            Ok(short @ 0..=0x7f) => encoded.push(short),
+            Ok(long) => encoded.extend([0x81, long]),
+            Err(_) => {
+                encoded.push(0x82);
+                encoded.extend(len.to_be_bytes());
+            }
+        }
+        encoded.extend_from_slice(contents);
+        Ok(encoded)
+    }
+
+    /// Issues a certificate for example.com from a CA that issues `standalone` and answers
+    /// requests for the landmark-relative certificate with `landmark`.
+    async fn issue_from_mtc_ca(
+        standalone: &CertificatePath,
+        landmark: impl IntoIterator<Item = Landmark>,
+    ) -> Result<(Harness, IssuedCertificate), BoxError> {
+        let ca = MockCa::new(&Chains::generate()?)
+            .authorization(
+                "apex",
+                "example.com",
+                "valid",
+                &[ChallengeType::Http01],
+                Validation::Never,
+            )
+            .mtc(standalone.clone(), landmark);
+        let harness = Harness::new(ca, &[ChallengeType::Http01], IssueOptions::default()).await?;
+        let (result, _) = harness.issue(request(&["example.com"])?).await;
+        Ok((harness, result?))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn downloads_keep_certificate_properties_and_optional_alternates() -> TestResult {
+        let spki = KeyPair::generate()?.subject_public_key_info();
+        let standalone = mtc_path(&STANDALONE, &spki, "example.com")?;
+        // Downloading the landmark-relative certificate would fail, but issuance does not try.
+        let (harness, issued) = issue_from_mtc_ca(
+            &standalone,
+            [Landmark::Failure(StatusCode::INTERNAL_SERVER_ERROR)],
+        )
+        .await?;
+
+        assert_eq!(issued.chain_pem, standalone.chain_pem());
+        let properties = issued
+            .properties
+            .as_ref()
+            .ok_or("the CA sent certificate properties")?;
+        assert_eq!(properties, standalone.properties());
+        assert_eq!(
+            properties.trust_anchor_id().map(ToString::to_string),
+            Some("32473.100".to_owned())
+        );
+        assert_eq!(
+            properties
+                .trust_anchor_groups()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["32473.100.2.{0-}.{0-}"]
+        );
+        assert_eq!(
+            issued.optional_alternates,
+            [Url::parse(&format!("{BASE}/cert/1/landmark"))?]
+        );
+        assert!(
+            harness
+                .ca
+                .requests(&Method::POST, "/cert/1/landmark")
+                .is_empty(),
+            "issuance must not wait for an optional alternate chain"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_alternates_are_pending_until_the_ca_has_them() -> TestResult {
+        let spki = KeyPair::generate()?.subject_public_key_info();
+        let standalone = mtc_path(&STANDALONE, &spki, "example.com")?;
+        let landmark_relative = mtc_path(&LANDMARK_RELATIVE, &spki, "example.com")?;
+        let (harness, issued) = issue_from_mtc_ca(
+            &standalone,
+            [
+                Landmark::NotYet(Some(3600)),
+                Landmark::NotYet(None),
+                Landmark::Ready(landmark_relative.clone()),
+            ],
+        )
+        .await?;
+        let url = issued
+            .optional_alternates
+            .first()
+            .ok_or("the CA links an optional alternate chain")?;
+        let client = harness.issuer.client();
+
+        let pending = client
+            .download_optional_alternate(url, &issued.chain_pem)
+            .await?;
+        assert!(
+            matches!(
+                pending,
+                OptionalAlternate::Pending {
+                    retry_after: Some(RetryAfter::Delay(delay)),
+                } if delay == Duration::from_secs(3600)
+            ),
+            "{pending:?}"
+        );
+        let pending = client
+            .download_optional_alternate(url, &issued.chain_pem)
+            .await?;
+        assert!(
+            matches!(pending, OptionalAlternate::Pending { retry_after: None }),
+            "{pending:?}"
+        );
+        let OptionalAlternate::Ready(chain) = client
+            .download_optional_alternate(url, &issued.chain_pem)
+            .await?
+        else {
+            return Err("the third answer is the landmark-relative certificate".into());
+        };
+
+        assert_eq!(chain.chain_pem, landmark_relative.chain_pem());
+        let properties = chain
+            .properties
+            .as_ref()
+            .ok_or("the CA sent certificate properties")?;
+        assert_eq!(
+            properties.trust_anchor_id().map(ToString::to_string),
+            Some("32473.100.1.8.42".to_owned())
+        );
+        assert_eq!(
+            properties
+                .trust_anchor_groups()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["32473.100.2.8.{42-}"]
+        );
+        let requests = harness.ca.requests(&Method::POST, "/cert/1/landmark");
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|logged| logged.accept.as_deref() == Some(CERTIFICATE_ACCEPT)),
+            "{requests:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_alternate_errors_go_to_the_caller() -> TestResult {
+        let spki = KeyPair::generate()?.subject_public_key_info();
+        let standalone = mtc_path(&STANDALONE, &spki, "example.com")?;
+        let (harness, issued) = issue_from_mtc_ca(
+            &standalone,
+            [
+                Landmark::Failure(StatusCode::INTERNAL_SERVER_ERROR),
+                Landmark::Ready(mtc_path(&LANDMARK_RELATIVE, &spki, "example.com")?),
+            ],
+        )
+        .await?;
+        let url = issued
+            .optional_alternates
+            .first()
+            .ok_or("the CA links an optional alternate chain")?;
+        let client = harness.issuer.client();
+
+        let error = client
+            .download_optional_alternate(url, &issued.chain_pem)
+            .await
+            .expect_err("the CA fails");
+        assert!(
+            matches!(error, CoreError::Acme { status: 500, .. }),
+            "{error:?}"
+        );
+        let ready = client
+            .download_optional_alternate(url, &issued.chain_pem)
+            .await?;
+        assert!(matches!(ready, OptionalAlternate::Ready(_)), "{ready:?}");
+        let error = client
+            .download_optional_alternate(url, &issued.chain_pem)
+            .await
+            .expect_err("the CA no longer has the chain");
+        assert!(
+            matches!(error, CoreError::Acme { status: 404, .. }),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_alternates_must_certify_the_same_key_and_names() -> TestResult {
+        let spki = KeyPair::generate()?.subject_public_key_info();
+        let other_spki = KeyPair::generate()?.subject_public_key_info();
+        let standalone = mtc_path(&STANDALONE, &spki, "example.com")?;
+        let (harness, issued) = issue_from_mtc_ca(
+            &standalone,
+            [
+                Landmark::Ready(mtc_path(&LANDMARK_RELATIVE, &other_spki, "example.com")?),
+                Landmark::Ready(mtc_path(&LANDMARK_RELATIVE, &spki, "example.org")?),
+                Landmark::Ready(mtc_path(&LANDMARK_RELATIVE, &spki, "example.com")?),
+            ],
+        )
+        .await?;
+        let url = issued
+            .optional_alternates
+            .first()
+            .ok_or("the CA links an optional alternate chain")?;
+        let client = harness.issuer.client();
+
+        for (certificate_pem, expected) in [
+            (
+                issued.chain_pem.as_str(),
+                "the alternate certificate is for another public key",
+            ),
+            (
+                issued.chain_pem.as_str(),
+                "the alternate certificate has other subject alternative names",
+            ),
+            (
+                "not a certificate",
+                "the order's certificate cannot be parsed",
+            ),
+        ] {
+            let error = client
+                .download_optional_alternate(url, certificate_pem)
+                .await
+                .expect_err(expected);
+            assert!(
+                matches!(error, CoreError::AlternateRejected { reason } if reason == expected),
+                "{error:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cas_that_ignore_certificate_properties_send_plain_chains() -> TestResult {
+        let chains = Chains::generate()?;
+        let ca = MockCa::new(&chains).authorization(
+            "apex",
+            "example.com",
+            "valid",
+            &[ChallengeType::Http01],
+            Validation::Never,
+        );
+        let harness = Harness::new(ca, &[ChallengeType::Http01], IssueOptions::default()).await?;
+
+        let (result, _) = harness.issue(request(&["example.com"])?).await;
+        let issued = result?;
+
+        assert_eq!(issued.chain_pem, chains.default);
+        assert!(issued.properties.is_none(), "{:?}", issued.properties);
+        assert_eq!(issued.optional_alternates, Vec::<Url>::new());
+        Ok(())
+    }
 }

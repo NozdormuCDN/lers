@@ -1,5 +1,5 @@
 //! Minimal `Link` header parsing (RFC 8288), enough to find alternate certificate chains
-//! (RFC 8555 §7.4.2).
+//! (RFC 8555 §7.4.2) and optional alternate chains (draft-ietf-plants-merkle-tree-certs-09 §9.1).
 
 use http::HeaderMap;
 use http::header::LINK;

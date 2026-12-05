@@ -11,6 +11,13 @@
 //! - [`Renewer`]: keeps [`ManagedCertificate`]s valid: polls ARI, renews due certificates with
 //!   their issuer, backs off after failures, publishes to `CertWatch` and calls a deploy hook.
 //!
+//! With the `mtc` feature, certificate downloads ask for the
+//! `application/pem-certificate-chain-with-properties` format and keep the certificate properties
+//! that come with the chain (draft-ietf-tls-trust-anchor-ids-08). [`IssuedCertificate`] then also
+//! lists the optional alternate chains that the CA links from the certificate, such as the
+//! landmark-relative form of a Merkle Tree Certificate (draft-ietf-plants-merkle-tree-certs-09),
+//! and `AcmeClient::download_optional_alternate` fetches them.
+//!
 //! This crate never reads process environment variables; all configuration is passed in
 //! explicitly.
 
@@ -28,6 +35,8 @@ mod issuer;
 mod link_header;
 mod managed_certificate;
 mod nonce_pool;
+#[cfg(feature = "mtc")]
+mod optional_alternate;
 mod order_flow;
 mod order_state;
 mod renew_error;
@@ -57,6 +66,8 @@ pub use issuer::Issuer;
 pub use lers_http::{HttpError, HttpTransport, ReqwestTransport, TransportOptions, TrustAnchors};
 pub use managed_certificate::ManagedCertificate;
 pub use nonce_pool::NoncePool;
+#[cfg(feature = "mtc")]
+pub use optional_alternate::{AlternateChain, OptionalAlternate};
 pub use order_flow::{OrderFlow, PendingProgress, ProcessingProgress};
 pub use order_state::{OrderState, Pending, Processing, Ready, Valid};
 pub use renew_error::RenewError;

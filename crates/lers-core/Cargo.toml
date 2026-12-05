@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs): certificate downloads ask for
+# certificate properties and keep the URLs of optional alternate chains, such as the
+# landmark-relative certificate, which `AcmeClient::download_optional_alternate` fetches.
+mtc = ["lers-proto/mtc"]
+
 [dependencies]
 futures-util.workspace = true
 http.workspace = true

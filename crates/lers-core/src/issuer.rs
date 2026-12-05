@@ -22,7 +22,7 @@ use crate::issue_event::{IssueEvent, ReplacesOmitted};
 use crate::issue_options::{IssueOptions, UnlistedProfile};
 use crate::issue_request::{IssueParts, IssueRequest};
 use crate::issued_certificate::{self, IssuedCertificate};
-use crate::order_flow::{self, OrderFlow, PendingProgress, ProcessingProgress};
+use crate::order_flow::{self, CertificateChain, OrderFlow, PendingProgress, ProcessingProgress};
 use crate::order_state::{Pending, Ready, Valid};
 use crate::retry_after::RetryAfter;
 use crate::solver_set::SolverSet;
@@ -50,7 +50,10 @@ const FAR_FUTURE: Duration = Duration::from_hours(100 * 365 * 24);
 /// 5. waits for the order to become ready, submits the CSR and polls until the certificate is
 ///    issued;
 /// 6. downloads the certificate chain, switching to an alternate chain (RFC 8555 §7.4.2) when a
-///    preferred issuer was requested and offered.
+///    preferred issuer was requested and offered. With the `mtc` feature, it keeps the chain's
+///    certificate properties and the URLs of the optional alternate chains, without fetching
+///    them: the landmark-relative form of a Merkle Tree Certificate usually becomes available only
+///    after the CA's next landmark.
 ///
 /// Polls honor the CA's `Retry-After` and otherwise back off up to
 /// [`IssueOptions::max_poll_interval`], and the whole run is bounded by
@@ -196,18 +199,22 @@ impl<T: HttpTransport> Issuer<T> {
         let order = deadline.run(self.await_ready(order, deadline)).await?;
         on_event(&IssueEvent::Finalizing { url: order.url() }).await;
         let order = deadline.run(self.finalize(order, &csr, deadline)).await?;
-        let (chain_pem, certificate_url) = deadline
+        let download = deadline
             .run(self.download(&order, preferred_chain.as_deref(), &on_event))
             .await?;
         on_event(&IssueEvent::CertificateIssued {
-            url: &certificate_url,
+            url: &download.certificate_url,
         })
         .await;
         Ok(IssuedCertificate {
-            chain_pem,
+            chain_pem: download.chain.pem,
+            #[cfg(feature = "mtc")]
+            properties: download.chain.properties,
+            #[cfg(feature = "mtc")]
+            optional_alternates: download.optional_alternates,
             private_key: csr.into_private_key(),
             order_url: order.url().clone(),
-            certificate_url,
+            certificate_url: download.certificate_url,
             order: order.order().clone(),
         })
     }
@@ -355,22 +362,44 @@ impl<T: HttpTransport> Issuer<T> {
         order: &OrderFlow<Valid, T>,
         preferred: Option<&str>,
         on_event: &F,
-    ) -> Result<(String, Url), IssueError>
+    ) -> Result<Download, IssueError>
     where
         F: AsyncFn(&IssueEvent<'_>),
     {
-        let url = order
+        let certificate_url = order
             .certificate_url()
             .cloned()
             .ok_or(CoreError::MissingField {
                 field: "certificate",
             })?;
-        let default = order.download_chain(&url).await?;
-        let Some(preferred) = preferred else {
-            return Ok((default.pem, url));
+        let default = order.download_chain(&certificate_url).await?;
+        #[cfg(feature = "mtc")]
+        let optional_alternates = default.optional_alternates.clone();
+        let chain = match preferred {
+            Some(preferred) => Self::preferred_chain(order, default, preferred, on_event).await,
+            None => default,
         };
+        Ok(Download {
+            chain,
+            certificate_url,
+            #[cfg(feature = "mtc")]
+            optional_alternates,
+        })
+    }
+
+    /// Returns the first chain whose topmost certificate was issued by `preferred`, trying
+    /// `default` before its alternates, or `default` if none matches.
+    async fn preferred_chain<F>(
+        order: &OrderFlow<Valid, T>,
+        default: CertificateChain,
+        preferred: &str,
+        on_event: &F,
+    ) -> CertificateChain
+    where
+        F: AsyncFn(&IssueEvent<'_>),
+    {
         if issued_certificate::top_issuer_common_name(&default.pem).as_deref() == Some(preferred) {
-            return Ok((default.pem, url));
+            return default;
         }
         for alternate in &default.alternates {
             match order.download_chain(alternate).await {
@@ -378,7 +407,7 @@ impl<T: HttpTransport> Issuer<T> {
                     if issued_certificate::top_issuer_common_name(&chain.pem).as_deref()
                         == Some(preferred) =>
                 {
-                    return Ok((chain.pem, url));
+                    return chain;
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -387,7 +416,7 @@ impl<T: HttpTransport> Issuer<T> {
             }
         }
         on_event(&IssueEvent::PreferredChainUnavailable { issuer: preferred }).await;
-        Ok((default.pem, url))
+        default
     }
 }
 
@@ -399,6 +428,16 @@ impl<T: HttpTransport> Debug for Issuer<T> {
             .field("options", &self.options)
             .finish()
     }
+}
+
+/// The certificate chain that [`Issuer::download`] chose, and where it came from.
+struct Download {
+    chain: CertificateChain,
+    /// URL of the CA's default chain.
+    certificate_url: Url,
+    /// URLs of the optional alternate chains that the CA linked from its default chain.
+    #[cfg(feature = "mtc")]
+    optional_alternates: Vec<Url>,
 }
 
 /// The end of the time budget of one issuance.
