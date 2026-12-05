@@ -103,6 +103,14 @@ pub enum CoreError {
     /// The retry hook aborted the request.
     #[error("retry hook aborted the request")]
     RetryAborted,
+    /// An optional alternate chain was rejected: it does not certify the same key and names as
+    /// the order's certificate, or a certificate cannot be parsed.
+    #[cfg(feature = "mtc")]
+    #[error("optional alternate chain rejected: {reason}")]
+    AlternateRejected {
+        /// Reason for the rejection.
+        reason: &'static str,
+    },
     /// A cryptographic operation failed.
     #[error(transparent)]
     Crypto(#[from] CryptoError),

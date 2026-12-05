@@ -37,7 +37,7 @@ deploy hooks.
 | `lers-dns` | `DnsProvider` trait, provider registry and zone discovery; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
 | `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore` |
-| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload |
+| `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload; Merkle Tree Certificate downloads with the `mtc` feature |
 | `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands |
 
 The CLI configuration format is documented in [`examples/lers.example.toml`](examples/lers.example.toml).
@@ -100,6 +100,24 @@ be loaded. lers does not sign ACME requests with ML-DSA keys, so they cannot be 
 The feature is off by default. Its tests check keys, CSRs and certificates against the examples
 in RFC 9881; none of them involves a CA.
 
+## Merkle Tree Certificates
+
+With the `mtc` cargo feature of `lers-core`, which also turns on `mtc` in `lers-proto`,
+certificate downloads ask for the `application/pem-certificate-chain-with-properties` format of
+draft-ietf-tls-trust-anchor-ids-08, in which CAs deliver Merkle Tree Certificates
+(draft-ietf-plants-merkle-tree-certs-09), and still accept a plain PEM chain from CAs that do not
+offer it. `IssuedCertificate` then holds the certificate properties that came with the chain, such
+as the trust anchor ID that a TLS server matches against the trust anchors a client asks for, and
+the URLs that the CA links with `rel="acme-optional-alternate"`, such as that of the
+landmark-relative certificate.
+
+Issuance does not wait for an optional alternate chain. `AcmeClient::download_optional_alternate`
+fetches one when asked: while the CA answers HTTP 202, it returns `OptionalAlternate::Pending` with
+the CA's `Retry-After`, and it accepts the chain only if its certificate has the same public key,
+subject and subject alternative names as the order's certificate. A failure there does not affect
+the order's certificate. The feature is off by default, and the CLI does not use it yet. Its tests
+run against a mock CA and the examples in the drafts.
+
 ## Development gates
 
 CI (`.github/workflows/ci.yml`) runs exactly these commands with toolchain 1.99.0 (pinned in
@@ -118,6 +136,7 @@ cargo clippy -p lers-dns --all-targets --no-default-features --features provider
 cargo clippy -p lers-crypto --all-targets -- -D warnings
 cargo clippy -p lers-cli --all-targets -- -D warnings
 cargo clippy -p lers-proto --all-targets -- -D warnings
+cargo clippy -p lers-core --all-targets -- -D warnings
 cargo test --workspace --all-features      # on Linux and macOS
 cargo run --bin lers -- --help
 cargo run --bin lers -- daemon --help
@@ -148,9 +167,11 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
 
 ## Roadmap
 
-- Post-quantum certificates for the ML-DSA keys of the `ml-dsa` feature: Merkle Tree
-  Certificates, including landmark-relative certificates (draft-ietf-plants-merkle-tree-certs).
-  Let's Encrypt aims to make MTCs generally available in early February 2027.
+- The rest of Merkle Tree Certificate support: keeping the standalone and landmark-relative
+  certificates side by side in storage, fetching the landmark-relative certificate in the
+  `Renewer` and the daemon once the CA has it while `CertWatch` keeps serving the standalone one,
+  showing MTC details in `cert inspect`, and a check against a live CA. Let's Encrypt aims to make
+  MTCs generally available in early February 2027.
 - Waiting until a DNS-01 record is visible on the authoritative name servers of its zone before
   the CA is asked to validate it. Today only the Route 53 provider waits, until Route 53 reports
   that its own name servers have applied the change.

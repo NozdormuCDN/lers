@@ -3,6 +3,8 @@ use std::marker::PhantomData;
 
 use lers_crypto::Csr;
 use lers_http::{HttpTransport, ReqwestTransport};
+#[cfg(feature = "mtc")]
+use lers_proto::CertificatePropertyList;
 use lers_proto::{
     Authorization, AuthorizationStatus, Challenge, ChallengeType, FinalizeOrder, Order,
     OrderStatus, ProtoError, SubjectId,
@@ -17,10 +19,14 @@ use crate::core_error::CoreError;
 use crate::link_header;
 use crate::order_state::{OrderState, Pending, Processing, Ready, Valid};
 use crate::retry_after::RetryAfter;
-use crate::transport_pipeline::PEM_CERTIFICATE_CHAIN;
+use crate::transport_pipeline::CERTIFICATE_ACCEPT;
 
 /// Link relation of an alternate certificate chain (RFC 8555 §7.4.2).
 const ALTERNATE: &str = "alternate";
+/// Link relation of an optional alternate certificate chain (draft-ietf-plants-merkle-tree-certs-09
+/// §9.1).
+#[cfg(feature = "mtc")]
+const OPTIONAL_ALTERNATE: &str = "acme-optional-alternate";
 
 /// Typestate order: `Pending` → `Ready` → `Processing` → `Valid`.
 ///
@@ -63,8 +69,14 @@ pub enum ProcessingProgress<T: HttpTransport = ReqwestTransport> {
 pub(crate) struct CertificateChain {
     /// PEM certificate chain, leaf first.
     pub(crate) pem: String,
+    /// Certificate properties that the CA sent with the chain.
+    #[cfg(feature = "mtc")]
+    pub(crate) properties: Option<CertificatePropertyList>,
     /// URLs of alternate chains for the same certificate (RFC 8555 §7.4.2).
     pub(crate) alternates: Vec<Url>,
+    /// URLs of optional alternate chains (draft-ietf-plants-merkle-tree-certs-09 §9.1).
+    #[cfg(feature = "mtc")]
+    pub(crate) optional_alternates: Vec<Url>,
 }
 
 impl<S: OrderState, T: HttpTransport> OrderFlow<S, T> {
@@ -298,9 +310,13 @@ impl<T: HttpTransport> OrderFlow<Valid, T> {
 
     /// Downloads the PEM certificate chain (RFC 8555 §7.4.2).
     ///
+    /// With the `mtc` feature, a chain that the CA sends with certificate properties is returned
+    /// without them.
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if the download fails or the certificate chain is not UTF-8 text.
+    /// Returns [`CoreError`] if the download fails or the certificate chain is not UTF-8 text, and
+    /// with the `mtc` feature also if a chain with certificate properties is malformed.
     pub async fn download_certificate(&self) -> Result<String, CoreError> {
         let Some(url) = &self.order.certificate else {
             return Err(CoreError::MissingField {
@@ -311,16 +327,28 @@ impl<T: HttpTransport> OrderFlow<Valid, T> {
     }
 
     /// Downloads the PEM certificate chain at `url` together with the URLs of the alternate chains
-    /// the CA links to with `Link: <…>;rel="alternate"` (RFC 8555 §7.4.2).
+    /// the CA links to with `Link: <…>;rel="alternate"` (RFC 8555 §7.4.2) and, with the `mtc`
+    /// feature, the chain's certificate properties and the URLs of the optional alternate chains
+    /// (`rel="acme-optional-alternate"`).
     pub(crate) async fn download_chain(&self, url: &Url) -> Result<CertificateChain, CoreError> {
         let response = self
             .client
-            .post_as_get(url, Some(PEM_CERTIFICATE_CHAIN))
+            .post_as_get(url, Some(CERTIFICATE_ACCEPT))
             .await?;
         let alternates = link_header::targets(response.headers(), ALTERNATE, url);
+        #[cfg(feature = "mtc")]
+        let optional_alternates = link_header::targets(response.headers(), OPTIONAL_ALTERNATE, url);
+        #[cfg(feature = "mtc")]
+        let (pem, properties) = response.into_certificate_chain()?;
+        #[cfg(not(feature = "mtc"))]
+        let pem = response.into_pem_chain()?;
         Ok(CertificateChain {
-            pem: response.into_pem_chain()?,
+            pem,
+            #[cfg(feature = "mtc")]
+            properties,
             alternates,
+            #[cfg(feature = "mtc")]
+            optional_alternates,
         })
     }
 }

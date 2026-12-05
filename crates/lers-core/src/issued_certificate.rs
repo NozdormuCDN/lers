@@ -1,6 +1,8 @@
 use std::fmt::{self, Debug, Formatter};
 
 use lers_crypto::PrivateKeyMaterial;
+#[cfg(feature = "mtc")]
+use lers_proto::CertificatePropertyList;
 use lers_proto::Order;
 use lers_storage::{CertName, CertificateBundle, StorageError};
 use rustls_pki_types::CertificateDer;
@@ -15,6 +17,20 @@ pub struct IssuedCertificate {
     /// PEM certificate chain, leaf first: the preferred chain if one was requested and offered,
     /// otherwise the CA's default chain.
     pub chain_pem: String,
+    /// Certificate properties that the CA sent with the chain in the
+    /// `application/pem-certificate-chain-with-properties` format
+    /// (draft-ietf-tls-trust-anchor-ids-08 §7), such as the trust anchor IDs of a Merkle Tree
+    /// Certificate; `None` if the CA sent a plain chain.
+    #[cfg(feature = "mtc")]
+    pub properties: Option<CertificatePropertyList>,
+    /// URLs of the optional alternate chains that the CA linked from its default chain
+    /// (draft-ietf-plants-merkle-tree-certs-09 §9.1), such as the landmark-relative form of a
+    /// Merkle Tree Certificate.
+    ///
+    /// [`AcmeClient::download_optional_alternate`](crate::AcmeClient::download_optional_alternate)
+    /// fetches them once the CA has them. Issuance does not wait for them.
+    #[cfg(feature = "mtc")]
+    pub optional_alternates: Vec<Url>,
     /// Private key of the certificate.
     pub private_key: PrivateKeyMaterial,
     /// Order URL.
@@ -38,9 +54,20 @@ impl IssuedCertificate {
 
 impl Debug for IssuedCertificate {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IssuedCertificate")
+        let mut debug = f.debug_struct("IssuedCertificate");
+        debug
             .field("order_url", &self.order_url.as_str())
-            .field("certificate_url", &self.certificate_url.as_str())
+            .field("certificate_url", &self.certificate_url.as_str());
+        #[cfg(feature = "mtc")]
+        debug.field("properties", &self.properties).field(
+            "optional_alternates",
+            &self
+                .optional_alternates
+                .iter()
+                .map(Url::as_str)
+                .collect::<Vec<_>>(),
+        );
+        debug
             .field("private_key", &self.private_key)
             .finish_non_exhaustive()
     }
