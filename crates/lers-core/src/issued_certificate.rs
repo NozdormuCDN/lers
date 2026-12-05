@@ -42,13 +42,21 @@ pub struct IssuedCertificate {
 }
 
 impl IssuedCertificate {
-    /// Packs the chain and the private key into a storage bundle under `name`.
+    /// Packs the chain and the private key into a storage bundle under `name`, with the
+    /// certificate properties and the URLs of the optional alternate chains if the `mtc` feature
+    /// is on.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the chain cannot be parsed.
     pub fn into_bundle(self, name: CertName) -> Result<CertificateBundle, StorageError> {
-        CertificateBundle::try_new(name, self.chain_pem, self.private_key.to_pkcs8_pem())
+        let bundle =
+            CertificateBundle::try_new(name, self.chain_pem, self.private_key.to_pkcs8_pem())?;
+        #[cfg(feature = "mtc")]
+        let bundle = bundle
+            .with_properties(self.properties)
+            .with_optional_alternates(self.optional_alternates);
+        Ok(bundle)
     }
 }
 

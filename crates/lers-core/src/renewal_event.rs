@@ -1,6 +1,10 @@
+#[cfg(feature = "mtc")]
+use lers_proto::CertificatePath;
 use lers_proto::{AriCertId, RenewalInfo};
 use lers_storage::{CertMetadata, StorageError};
 use time::OffsetDateTime;
+#[cfg(feature = "mtc")]
+use url::Url;
 
 use crate::core_error::{BoxError, CoreError};
 use crate::issue_event::IssueEvent;
@@ -81,9 +85,48 @@ pub enum RenewalEvent<'event> {
         metadata: &'event CertMetadata,
     },
     /// The deploy hook failed. The new certificate is saved and published anyway, and the hook
-    /// is not called again for it.
+    /// is not called again for it. With the `mtc` feature, this is also reported when the hook
+    /// fails for a new version that adds a downloaded optional alternate chain.
     DeployFailed {
         /// Cause of the failure.
         error: &'event BoxError,
+    },
+    /// An optional alternate chain of the certificate (draft-ietf-plants-merkle-tree-certs-09
+    /// §9.1), such as its landmark-relative form, was downloaded and saved with it.
+    #[cfg(feature = "mtc")]
+    AlternateDownloaded {
+        /// URL of the chain.
+        url: &'event Url,
+        /// The chain, with the certificate properties that came with it.
+        path: &'event CertificatePath,
+    },
+    /// The CA does not have an optional alternate chain ready yet (HTTP 202).
+    #[cfg(feature = "mtc")]
+    AlternatePending {
+        /// URL of the chain.
+        url: &'event Url,
+        /// When the renewer asks again.
+        next_attempt: OffsetDateTime,
+    },
+    /// Downloading an optional alternate chain failed, for example because the CA sent a chain
+    /// for another key or other names.
+    #[cfg(feature = "mtc")]
+    AlternateFailed {
+        /// URL of the chain.
+        url: &'event Url,
+        /// Cause of the failure.
+        error: &'event CoreError,
+        /// When the renewer tries again.
+        next_attempt: OffsetDateTime,
+    },
+    /// A downloaded optional alternate chain could not be saved with the certificate.
+    #[cfg(feature = "mtc")]
+    AlternateNotSaved {
+        /// URL of the chain.
+        url: &'event Url,
+        /// Cause of the failure.
+        error: &'event StorageError,
+        /// When the renewer downloads the chain again.
+        next_attempt: OffsetDateTime,
     },
 }

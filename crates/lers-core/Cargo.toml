@@ -9,8 +9,9 @@ publish.workspace = true
 [features]
 # Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs): certificate downloads ask for
 # certificate properties and keep the URLs of optional alternate chains, such as the
-# landmark-relative certificate, which `AcmeClient::download_optional_alternate` fetches.
-mtc = ["lers-proto/mtc"]
+# landmark-relative certificate, which `AcmeClient::download_optional_alternate` fetches and the
+# `Renewer` downloads once the CA has them.
+mtc = ["lers-proto/mtc", "lers-storage/mtc"]
 
 [dependencies]
 futures-util.workspace = true
