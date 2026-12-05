@@ -3,8 +3,9 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use lers_proto::{
-    AcmeErrorCode, AriCertId, ChallengeToken, DnsName, Fqdn, Jwk, JwkThumbprint, KeyAuthorization,
-    KeyChange, Order, OrderStatus, ProblemDetails, ProtoError, SubjectId,
+    AcmeErrorCode, AriCertId, ChallengeToken, DnsName, Fqdn, Jwk, JwkThumbprint, JwsAlgorithm,
+    KeyAuthorization, KeyChange, MlDsaParameterSet, Order, OrderStatus, ProblemDetails, ProtoError,
+    SubjectId,
 };
 use url::Url;
 
@@ -284,6 +285,30 @@ fn jwk_serializes_members_in_rfc7638_order() {
         json, r#"{"e":"AQAB","kty":"RSA","n":"0vw"}"#,
         "members must be emitted compactly in lexicographic order"
     );
+}
+
+#[test]
+fn ml_dsa_jwks_are_akp_keys_that_name_their_algorithm() {
+    for (parameter_set, alg) in [
+        (MlDsaParameterSet::MlDsa44, "ML-DSA-44"),
+        (MlDsaParameterSet::MlDsa65, "ML-DSA-65"),
+        (MlDsaParameterSet::MlDsa87, "ML-DSA-87"),
+    ] {
+        let jwk = Jwk::from_ml_dsa(parameter_set, &[0xd2, 0xfc]);
+        assert_eq!(jwk.key_type(), "AKP");
+        let json = serde_json::to_string(&jwk).expect("JWK must serialize");
+        assert_eq!(
+            json,
+            format!(r#"{{"alg":"{alg}","kty":"AKP","pub":"0vw"}}"#),
+            "RFC 9964 requires `alg`, `kty` and `pub` in the Thumbprint, in this order"
+        );
+        let jws_algorithm =
+            serde_json::to_value(parameter_set.jws_algorithm()).expect("alg must serialize");
+        assert_eq!(jws_algorithm, alg);
+        let parsed: JwsAlgorithm =
+            serde_json::from_value(jws_algorithm).expect("alg must deserialize");
+        assert_eq!(parsed, parameter_set.jws_algorithm());
+    }
 }
 
 #[test]

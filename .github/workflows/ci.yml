@@ -132,7 +132,7 @@ jobs:
             pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
           test -s crates/lers-core/tests/fixtures/pebble.minica.pem
       - name: End-to-end tests
-        run: cargo test -p lers-core -p lers-cli --test pebble -- --ignored
+        run: cargo test -p lers-core -p lers-cli --features lers-cli/ml-dsa --test pebble -- --ignored
       - name: Pebble logs
         if: failure()
         run: docker compose -f docker-compose.pebble.yml logs

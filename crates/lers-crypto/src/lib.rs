@@ -8,9 +8,10 @@
 //! - [`build_tls_alpn_01_cert`]: builds the RFC 8737 `acme-tls/1` self-signed challenge
 //!   certificate.
 //!
-//! The `ml-dsa` feature adds ML-DSA (FIPS 204) certificate keys: [`KeyAlgorithm`] gains
-//! `MlDsa44`, `MlDsa65` and `MlDsa87`, which [`PrivateKeyMaterial`] and [`CsrBuilder`] support.
-//! lers does not sign ACME requests with them, so [`AcmeSigner`] rejects them.
+//! The `ml-dsa` feature adds ML-DSA (FIPS 204) keys: [`KeyAlgorithm`] gains `MlDsa44`, `MlDsa65`
+//! and `MlDsa87`, which [`PrivateKeyMaterial`], [`CsrBuilder`] and [`AcmeSigner`] support. As
+//! account keys, they sign ACME requests with the JWS algorithms of the same names and are sent
+//! as `AKP` JWKs (RFC 9964).
 
 mod acme_signer;
 mod certified_key;

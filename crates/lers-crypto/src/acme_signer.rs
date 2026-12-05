@@ -3,6 +3,8 @@ use std::fmt::{self, Debug, Formatter};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, PublicKeyComponents};
+#[cfg(feature = "ml-dsa")]
+use aws_lc_rs::signature::PqdsaKeyPair;
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair,
     RSA_PKCS1_SHA256,
@@ -18,13 +20,12 @@ use url::Url;
 use crate::challenge_digest;
 use crate::crypto_error::CryptoError;
 use crate::key_algorithm::KeyAlgorithm;
+#[cfg(feature = "ml-dsa")]
+use crate::ml_dsa;
 use crate::private_key_material::PrivateKeyMaterial;
 
 /// Prefix byte of an uncompressed elliptic curve point (SEC 1 §2.3.3).
 const UNCOMPRESSED_POINT_TAG: u8 = 0x04;
-/// Why [`AcmeSigner::new`] rejects a key that lers uses for certificates only.
-const CERTIFICATE_KEY_ONLY: &str =
-    "lers uses ML-DSA keys for certificates only and does not sign ACME requests with them";
 
 /// Signer for an ACME account key.
 ///
@@ -42,6 +43,8 @@ enum SigningKeyPair {
     Ecdsa(EcdsaKeyPair),
     Ed25519(Ed25519KeyPair),
     Rsa(RsaKeyPair),
+    #[cfg(feature = "ml-dsa")]
+    MlDsa(PqdsaKeyPair),
 }
 
 impl AcmeSigner {
@@ -49,16 +52,10 @@ impl AcmeSigner {
     ///
     /// # Errors
     ///
-    /// Returns [`CryptoError::UnsupportedKey`] for an ML-DSA key, which lers uses for certificates
-    /// only, and if aws-lc-rs cannot parse the key. Returns [`CryptoError::Json`] if the JWK
-    /// cannot be serialized.
+    /// Returns [`CryptoError::UnsupportedKey`] if aws-lc-rs cannot parse the key. Returns
+    /// [`CryptoError::Json`] if the JWK cannot be serialized.
     pub fn new(key: PrivateKeyMaterial) -> Result<Self, CryptoError> {
-        let jws_algorithm = key
-            .algorithm()
-            .jws_algorithm()
-            .ok_or(CryptoError::UnsupportedKey {
-                reason: CERTIFICATE_KEY_ONLY,
-            })?;
+        let jws_algorithm = key.algorithm().jws_algorithm();
         let (key_pair, jwk) = parse_key_pair(&key)?;
         let thumbprint = jwk_thumbprint(&jwk)?;
         Ok(Self {
@@ -263,6 +260,10 @@ impl AcmeSigner {
                     .map_err(|_| CryptoError::Signing)?;
                 Ok(signature)
             }
+            #[cfg(feature = "ml-dsa")]
+            SigningKeyPair::MlDsa(key_pair) => {
+                ml_dsa::sign(key_pair, message).map_err(|_| CryptoError::Signing)
+            }
         }
     }
 }
@@ -328,9 +329,8 @@ fn parse_key_pair(key: &PrivateKeyMaterial) -> Result<(SigningKeyPair, Jwk), Cry
         }
         #[cfg(feature = "ml-dsa")]
         KeyAlgorithm::MlDsa44 | KeyAlgorithm::MlDsa65 | KeyAlgorithm::MlDsa87 => {
-            Err(CryptoError::UnsupportedKey {
-                reason: CERTIFICATE_KEY_ONLY,
-            })
+            let (key_pair, jwk) = ml_dsa::account_key(key)?;
+            Ok((SigningKeyPair::MlDsa(key_pair), jwk))
         }
     }
 }

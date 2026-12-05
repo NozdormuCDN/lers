@@ -9,6 +9,7 @@
 //! - RFC 8737: the `acme-tls/1` ALPN protocol ID for TLS-ALPN-01;
 //! - RFC 8738: IP address identifiers;
 //! - RFC 9773: ACME Renewal Information (ARI);
+//! - RFC 9964: the JWS algorithms and `AKP` JWKs of ML-DSA account keys;
 //! - RFC 7807: the problem details error model.
 //!
 //! The `mtc` feature adds the certificate properties of draft-ietf-tls-trust-anchor-ids-08 and
@@ -71,7 +72,7 @@ pub use dns_name::DnsName;
 pub use dns01_txt_value::Dns01TxtValue;
 pub use flattened_jws::{FlattenedJws, HeaderAuth, JwsAlgorithm, ProtectedHeader};
 pub use fqdn::Fqdn;
-pub use jwk::{EcCurve, Jwk};
+pub use jwk::{EcCurve, Jwk, MlDsaParameterSet};
 pub use jwk_thumbprint::JwkThumbprint;
 pub use key_authorization::KeyAuthorization;
 #[cfg(feature = "mtc")]

@@ -12,9 +12,7 @@ use crate::crypto_error::CryptoError;
 /// [`KeyAlgorithm::ACCOUNT_DEFAULT`] for account keys and [`KeyAlgorithm::CERTIFICATE_DEFAULT`]
 /// for certificate keys.
 ///
-/// The ML-DSA algorithms need the `ml-dsa` feature. lers uses them for certificate keys only and
-/// does not sign ACME requests with them, so [`KeyAlgorithm::jws_algorithm`] returns `None` for
-/// them.
+/// The ML-DSA algorithms need the `ml-dsa` feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -34,15 +32,15 @@ pub enum KeyAlgorithm {
     Rsa3072,
     /// RSA, 4096 bits (signs with RS256).
     Rsa4096,
-    /// ML-DSA-44 (FIPS 204, NIST security category 2), for certificate keys only.
+    /// ML-DSA-44 (FIPS 204, NIST security category 2; signs with `ML-DSA-44`).
     #[cfg(feature = "ml-dsa")]
     #[serde(rename = "ml-dsa-44")]
     MlDsa44,
-    /// ML-DSA-65 (FIPS 204, NIST security category 3), for certificate keys only.
+    /// ML-DSA-65 (FIPS 204, NIST security category 3; signs with `ML-DSA-65`).
     #[cfg(feature = "ml-dsa")]
     #[serde(rename = "ml-dsa-65")]
     MlDsa65,
-    /// ML-DSA-87 (FIPS 204, NIST security category 5), for certificate keys only.
+    /// ML-DSA-87 (FIPS 204, NIST security category 5; signs with `ML-DSA-87`).
     #[cfg(feature = "ml-dsa")]
     #[serde(rename = "ml-dsa-87")]
     MlDsa87,
@@ -61,17 +59,20 @@ impl KeyAlgorithm {
     /// 3072-bit keys when RSA is requested (announcement of 2026-12-03).
     pub const CERTIFICATE_DEFAULT: Self = Self::EcP384;
 
-    /// Returns the algorithm with which a key of this algorithm signs ACME requests (JWS), or
-    /// `None` if lers uses such keys for certificates only.
+    /// Returns the algorithm with which a key of this algorithm signs ACME requests (JWS).
     #[must_use]
-    pub fn jws_algorithm(self) -> Option<JwsAlgorithm> {
+    pub fn jws_algorithm(self) -> JwsAlgorithm {
         match self {
-            Self::EcP256 => Some(JwsAlgorithm::Es256),
-            Self::EcP384 => Some(JwsAlgorithm::Es384),
-            Self::Ed25519 => Some(JwsAlgorithm::EdDsa),
-            Self::Rsa2048 | Self::Rsa3072 | Self::Rsa4096 => Some(JwsAlgorithm::Rs256),
+            Self::EcP256 => JwsAlgorithm::Es256,
+            Self::EcP384 => JwsAlgorithm::Es384,
+            Self::Ed25519 => JwsAlgorithm::EdDsa,
+            Self::Rsa2048 | Self::Rsa3072 | Self::Rsa4096 => JwsAlgorithm::Rs256,
             #[cfg(feature = "ml-dsa")]
-            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => None,
+            Self::MlDsa44 => JwsAlgorithm::MlDsa44,
+            #[cfg(feature = "ml-dsa")]
+            Self::MlDsa65 => JwsAlgorithm::MlDsa65,
+            #[cfg(feature = "ml-dsa")]
+            Self::MlDsa87 => JwsAlgorithm::MlDsa87,
         }
     }
 

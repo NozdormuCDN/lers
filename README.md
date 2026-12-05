@@ -40,7 +40,7 @@ APIs through it.
 |---|---|
 | `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI); certificate properties and trust anchor IDs with the `mtc` feature |
 | `lers-http` | `HttpTransport` trait and the default `ReqwestTransport` (reqwest + rustls on aws-lc-rs), shared by the ACME client and the DNS providers |
-| `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates; ML-DSA certificate keys with the `ml-dsa` feature |
+| `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates; ML-DSA certificate and account keys with the `ml-dsa` feature |
 | `lers-dns` | `DnsProvider` trait, provider registry, zone discovery and a check that asks a zone's authoritative name servers for a TXT record; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; a DNS-01 solver that waits until the authoritative name servers serve each record; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
 | `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore` with its directory lock; certificate properties, optional alternate chains and PEM credential lists with the `mtc` feature |
@@ -113,11 +113,14 @@ the provider has published the record.
 certificate keys varies.
 
 With the `ml-dsa` cargo feature, which `lers-cli` passes on to `lers-crypto`, certificate keys
-can also be ML-DSA (FIPS 204): `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`. New keys are saved in
-the seed format that RFC 9881 recommends, and keys in any of its three private key formats can
-be loaded. lers does not sign ACME requests with ML-DSA keys, so they cannot be account keys.
-The feature is off by default. Its tests check keys, CSRs and certificates against the examples
-in RFC 9881; none of them involves a CA.
+and account keys can also be ML-DSA (FIPS 204): `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`. New
+keys are saved in the seed format that RFC 9881 recommends, and keys in any of its three private
+key formats can be loaded. An ML-DSA account key signs ACME requests with the JWS algorithm of
+the same name and is sent as an `AKP` JWK (RFC 9964), so the CA must accept ML-DSA account keys,
+as Pebble does. The feature is off by default. Its tests check keys, CSRs and certificates
+against the examples in RFC 9881 and account key thumbprints against those in RFC 9964. A Pebble
+end-to-end test registers an ML-DSA account, obtains a certificate for an ML-DSA key and rolls
+the account over to another ML-DSA key.
 
 ## Merkle Tree Certificates
 
@@ -187,14 +190,14 @@ cargo deny check                           # cargo-deny 0.20.2
 
 The end-to-end tests of the library and of the `lers` binary run against
 [Pebble](https://github.com/letsencrypt/pebble). Pebble rejects 15% of nonces, so the tests also
-exercise the `badNonce` retry path:
+exercise the `badNonce` retry path. The `ml-dsa` feature adds the test with ML-DSA keys:
 
 ```sh
 docker compose -f docker-compose.pebble.yml up -d
 mkdir -p crates/lers-core/tests/fixtures
 docker compose -f docker-compose.pebble.yml cp \
     pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
-cargo test -p lers-core -p lers-cli --test pebble -- --ignored
+cargo test -p lers-core -p lers-cli --features lers-cli/ml-dsa --test pebble -- --ignored
 docker compose -f docker-compose.pebble.yml down
 ```
 
