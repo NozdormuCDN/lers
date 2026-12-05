@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::slice;
@@ -352,7 +352,7 @@ async fn exec_provider_kills_hook_after_timeout() {
 
 #[tokio::test]
 async fn zone_locator_builds_with_explicit_nameservers() {
-    let locator = ZoneLocator::with_nameservers(&[IpAddr::from([127, 0, 0, 1])])
+    let locator = ZoneLocator::with_nameservers(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 53))])
         .expect("an explicit resolver must build without any network access");
     assert_eq!(format!("{locator:?}"), "ZoneLocator { .. }");
 }

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use lers_core::{
@@ -11,8 +12,8 @@ use lers_core::{
     ManagedCertificate, NewAccountOptions, RenewalEvent, RenewalReason, Renewer, RetryPolicy,
     SolverSet, TermsOfService, Unregistered,
 };
-use lers_dns::{DynDnsProvider, ProviderRegistry};
-use lers_solver::{CleanupReaper, Dns01Solver, ReaperOptions, WebrootSolver};
+use lers_dns::{DynDnsProvider, ProviderRegistry, ZoneLocator};
+use lers_solver::{CleanupReaper, ReaperOptions, WebrootSolver};
 use lers_storage::{AccountId, AccountStore, CertName, CertificateBundle, FsStore};
 use time::OffsetDateTime;
 use tracing::Instrument;
@@ -21,6 +22,7 @@ use url::Url;
 use crate::account_args;
 use crate::challenge_kind::ChallengeKind;
 use crate::challenge_servers::ChallengeServers;
+use crate::challenge_setup;
 use crate::cli_error::CliError;
 use crate::daemon_event::DaemonEvent;
 use crate::daemon_signals::{DaemonSignal, DaemonSignals};
@@ -37,16 +39,37 @@ const MAX_TENANT_RETRY: Duration = Duration::from_hours(1);
 /// not renewed in a loop.
 const RECHECK_AFTER_RENEWAL: Duration = Duration::from_hours(1);
 
-/// A configuration and the DNS provider instances it defines.
-pub(crate) type LoadedConfig = (LersConfig, BTreeMap<String, DynDnsProvider>);
+/// A configuration and what its dns-01 certificates share.
+pub(crate) type LoadedConfig = (LersConfig, DnsSetup);
 
-/// Reads and validates the configuration file, builds its DNS providers and checks the files it
-/// names.
+/// What the dns-01 certificates of a configuration share.
+pub(crate) struct DnsSetup {
+    /// DNS provider instances by name.
+    pub(crate) providers: BTreeMap<String, DynDnsProvider>,
+    /// Finds where the records go and which name servers must serve them; built only when a
+    /// certificate uses dns-01.
+    zone_locator: Option<Arc<ZoneLocator>>,
+    /// Whether to wait until every authoritative name server serves a record.
+    check_propagation: bool,
+}
+
+/// Reads and validates the configuration file, builds its DNS providers, checks the files it
+/// names and, if a certificate uses dns-01, sets up the zone locator.
 pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, CliError> {
     let mut config = LersConfig::load(path)?;
-    let dns_providers = config.build_dns_providers(&ProviderRegistry::with_builtin_providers())?;
+    let providers = config.build_dns_providers(&ProviderRegistry::with_builtin_providers())?;
     config.check_files(path)?;
-    Ok((config, dns_providers))
+    let zone_locator = if config.uses_dns01() {
+        Some(challenge_setup::zone_locator(&config.daemon.dns_resolvers)?)
+    } else {
+        None
+    };
+    let dns = DnsSetup {
+        providers,
+        zone_locator,
+        check_propagation: config.daemon.dns_propagation_check,
+    };
+    Ok((config, dns))
 }
 
 /// Daemon runtime.
@@ -63,7 +86,7 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, CliError> {
 pub(crate) struct Daemon {
     config_path: PathBuf,
     config: LersConfig,
-    dns_providers: BTreeMap<String, DynDnsProvider>,
+    dns: DnsSetup,
     renewer: Renewer<FsStore>,
     servers: ChallengeServers,
     reaper: CleanupReaper,
@@ -119,7 +142,7 @@ impl Daemon {
     /// called within a Tokio runtime.
     pub(crate) async fn start(
         config_path: PathBuf,
-        (config, dns_providers): LoadedConfig,
+        (config, dns): LoadedConfig,
     ) -> Result<Self, CliError> {
         let mut servers = ChallengeServers::new();
         servers
@@ -132,7 +155,7 @@ impl Daemon {
             cleanup_timeout,
             config_path,
             config,
-            dns_providers,
+            dns,
             servers,
             cas: BTreeMap::new(),
             tenants: BTreeMap::new(),
@@ -261,8 +284,7 @@ impl Daemon {
                     let Some(spec) = settings.spec() else {
                         continue;
                     };
-                    let solvers =
-                        solvers(settings, &self.servers, &self.reaper, &self.dns_providers);
+                    let solvers = solvers(settings, &self.servers, &self.reaper, &self.dns);
                     entry.insert(CertificateState {
                         managed: ManagedCertificate::new(
                             settings.name.clone(),
@@ -332,7 +354,7 @@ impl Daemon {
     where
         H: AsyncFn(&DaemonEvent<'_>),
     {
-        let (config, dns_providers) = match load_config(&self.config_path) {
+        let (config, dns) = match load_config(&self.config_path) {
             Ok(loaded) => loaded,
             Err(error) => {
                 hook(&DaemonEvent::ConfigReloadFailed { error: &error }).await;
@@ -349,7 +371,7 @@ impl Daemon {
         }
         self.renewer = renewer(&config);
         self.config = config;
-        self.dns_providers = dns_providers;
+        self.dns = dns;
         self.cas.clear();
         self.tenants.clear();
         self.certificates.clear();
@@ -530,7 +552,7 @@ fn solvers(
     settings: &CertificateSettings,
     servers: &ChallengeServers,
     reaper: &CleanupReaper,
-    dns_providers: &BTreeMap<String, DynDnsProvider>,
+    dns: &DnsSetup,
 ) -> SolverSet {
     let solvers = SolverSet::new();
     match settings.challenge {
@@ -541,16 +563,24 @@ fn solvers(
             None => solvers.with_solver(servers.http01_solver(reaper)),
         },
         ChallengeKind::TlsAlpn01 => solvers.with_solver(servers.tls_alpn01_solver(reaper)),
-        // The configuration check makes sure that the provider exists.
-        ChallengeKind::Dns01 => match settings
-            .dns_provider
-            .as_ref()
-            .and_then(|name| dns_providers.get(name))
-        {
-            Some(provider) => {
-                solvers.with_solver(Dns01Solver::new(provider.clone(), reaper.clone()))
+        // The configuration check makes sure that the provider exists, and the zone locator
+        // exists whenever a certificate uses dns-01.
+        ChallengeKind::Dns01 => match (
+            settings
+                .dns_provider
+                .as_ref()
+                .and_then(|name| dns.providers.get(name)),
+            &dns.zone_locator,
+        ) {
+            (Some(provider), Some(zone_locator)) => {
+                solvers.with_solver(challenge_setup::dns01_solver(
+                    provider.clone(),
+                    reaper,
+                    Arc::clone(zone_locator),
+                    dns.check_propagation,
+                ))
             }
-            None => solvers,
+            _ => solvers,
         },
     }
 }

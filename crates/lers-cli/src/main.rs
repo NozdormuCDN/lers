@@ -38,6 +38,7 @@ mod remote_address;
 mod remote_certificate;
 mod renewal_log;
 mod report;
+mod resolver_address;
 mod revoke_reason;
 mod storage_args;
 mod trust_args;

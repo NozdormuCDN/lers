@@ -8,6 +8,9 @@
 //!   never leak.
 //! - [`with_challenge`] wraps "set up -> run scope -> clean up" in a single call; the scope is an
 //!   `AsyncFnOnce`.
+//! - [`Dns01Solver`] publishes DNS-01 records through a DNS provider. It can follow the CNAME
+//!   delegation of `_acme-challenge` names and wait until every authoritative name server of the
+//!   zone serves the record.
 //! - [`ConcurrencyLimiter`] serializes DNS provider operations according to [`ConcurrencyPolicy`].
 //! - [`AcmeResolvesServerCert`] multiplexes TLS-ALPN-01 validation and application traffic on a
 //!   single rustls listener.

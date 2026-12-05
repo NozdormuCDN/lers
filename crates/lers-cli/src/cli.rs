@@ -107,6 +107,44 @@ mod tests {
     }
 
     #[test]
+    fn dns_resolvers_are_ip_addresses_with_an_optional_port() {
+        let issue = ["cert", "issue", "-d", "example.com", "--challenge", "dns"];
+        let cli = parse(
+            &[
+                issue.as_slice(),
+                &[
+                    "--dns-provider",
+                    "exec",
+                    "--dns-resolver",
+                    "192.0.2.53",
+                    "--dns-resolver",
+                    "[2001:db8::53]:5353",
+                    "--dns-skip-propagation-check",
+                ],
+            ]
+            .concat(),
+        );
+        assert!(cli.is_ok(), "{cli:?}");
+        let error = parse(
+            &[
+                issue.as_slice(),
+                &[
+                    "--dns-provider",
+                    "exec",
+                    "--dns-resolver",
+                    "dns.example.com",
+                ],
+            ]
+            .concat(),
+        )
+        .err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(ErrorKind::ValueValidation)
+        );
+    }
+
+    #[test]
     fn dns_challenge_requires_a_provider() {
         let error = parse(&["cert", "issue", "-d", "example.com", "--challenge", "dns"]).err();
         assert_eq!(

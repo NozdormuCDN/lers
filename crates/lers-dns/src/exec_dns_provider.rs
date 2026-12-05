@@ -50,7 +50,9 @@ pub struct ExecDnsConfig {
     /// Concurrency policy the script requires.
     #[serde(default)]
     pub concurrency: ConcurrencyPolicy,
-    /// Maximum time to wait for the record to take effect, in seconds.
+    /// Maximum time, in seconds, to wait until every authoritative name server of the zone serves
+    /// the record: the provider's [`Propagation::timeout`](crate::Propagation::timeout); 120 if
+    /// unset.
     #[serde(default)]
     pub propagation_timeout_secs: Option<u64>,
 }

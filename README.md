@@ -34,8 +34,8 @@ deploy hooks.
 | `lers-proto` | ACME wire types and validated newtypes (identifiers, nonces, JWS, problem details, ARI); certificate properties and trust anchor IDs with the `mtc` feature |
 | `lers-http` | `HttpTransport` trait and the default `ReqwestTransport` (reqwest + rustls on aws-lc-rs), shared by the ACME client and the DNS providers |
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates; ML-DSA certificate keys with the `ml-dsa` feature |
-| `lers-dns` | `DnsProvider` trait, provider registry and zone discovery; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
-| `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
+| `lers-dns` | `DnsProvider` trait, provider registry, zone discovery and a check that asks a zone's authoritative name servers for a TXT record; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
+| `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; a DNS-01 solver that waits until the authoritative name servers serve each record; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
 | `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore`; certificate properties, optional alternate chains and PEM credential lists with the `mtc` feature |
 | `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload; Merkle Tree Certificate downloads, including the landmark-relative certificate, with the `mtc` feature |
 | `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands; Merkle Tree Certificates with the `mtc` feature |
@@ -65,6 +65,16 @@ that the credentials can manage, unless the configuration names it, which the Cl
 Alibaba Cloud (ACS3), Tencent Cloud (TC3) and AWS (Signature Version 4) are built on aws-lc-rs and
 checked against published test vectors. The example configuration describes the settings of each
 kind.
+
+Before the CA is asked to validate a DNS-01 challenge, lers follows the CNAME records of the
+`_acme-challenge` name, so that a delegated name gets its TXT record at the end of the CNAME
+chain. It then waits until every authoritative name server of the zone serves the record: it asks
+them directly, without recursion, every 2 seconds for at most the provider's
+`propagation_timeout_secs` (120 by default). `--dns-resolver`, or `dns_resolvers` in the daemon
+configuration, names the recursive resolvers that look up the CNAME records, the zone and its name
+servers instead of the system's. Where the name servers cannot be reached on port 53,
+`--dns-skip-propagation-check`, or `dns_propagation_check = false`, has the CA validate as soon as
+the provider has published the record.
 
 ## Security baseline
 
@@ -193,6 +203,3 @@ fails once Pebble's 15-second validation timeout expires, and a rerun passes.
   previous certificate remains valid (draft-ietf-plants-merkle-tree-certs-09 §9.1); and serving
   each client the form it trusts, once rustls supports trust anchor IDs. Let's Encrypt aims to make
   MTCs generally available in early February 2027.
-- Waiting until a DNS-01 record is visible on the authoritative name servers of its zone before
-  the CA is asked to validate it. Today only the Route 53 provider waits, until Route 53 reports
-  that its own name servers have applied the change.

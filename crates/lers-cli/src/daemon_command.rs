@@ -39,7 +39,7 @@ impl DaemonArgs {
     pub(crate) async fn run(&self, out: &mut impl Write) -> Result<(), CliError> {
         let loaded = daemon::load_config(&self.config)?;
         if self.check {
-            let (config, dns_providers) = &loaded;
+            let (config, dns) = &loaded;
             config.describe(out)?;
             writeln!(
                 out,
@@ -47,7 +47,7 @@ impl DaemonArgs {
                  DNS provider instances: {}, deploy hooks: {})",
                 config.tenants.len(),
                 config.certificate_names().count(),
-                dns_providers.len(),
+                dns.providers.len(),
                 config.deploy_hooks.len()
             )?;
             return Ok(());

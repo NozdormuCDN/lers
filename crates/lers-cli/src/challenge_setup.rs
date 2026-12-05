@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lers_core::SolverSet;
-use lers_dns::DynDnsProvider;
+use lers_dns::{DynDnsProvider, ZoneLocator};
 use lers_solver::{
     AcmeResolvesServerCert, CleanupReaper, Dns01Solver, Http01Responder, Http01Server,
     Http01Solver, ReaperOptions, TlsAlpn01Server, TlsAlpn01Solver, WebrootSolver,
@@ -17,6 +17,7 @@ use tokio::signal::unix::{self, SignalKind};
 
 use crate::challenge_servers;
 use crate::cli_error::CliError;
+use crate::resolver_address::ResolverAddress;
 
 /// Default address of the standalone HTTP-01 server: port 80 on every address. Where the system
 /// allows dual-stack sockets, as Linux and macOS do by default, this covers IPv4 too.
@@ -35,8 +36,16 @@ pub(crate) enum ChallengeMethod {
     Webroot(PathBuf),
     /// TLS-ALPN-01 from a standalone listener on this address.
     AlpnListen(SocketAddr),
-    /// DNS-01 through this provider.
-    Dns(DynDnsProvider),
+    /// DNS-01 through a DNS provider.
+    Dns {
+        /// Publishes the records.
+        provider: DynDnsProvider,
+        /// Finds where each record goes, and the name servers that must serve it.
+        zone_locator: Arc<ZoneLocator>,
+        /// Whether to wait until every authoritative name server serves a record before the CA
+        /// is asked to validate it.
+        check_propagation: bool,
+    },
 }
 
 impl Display for ChallengeMethod {
@@ -45,7 +54,17 @@ impl Display for ChallengeMethod {
             Self::HttpListen(address) => write!(f, "http-01, listening on {address}"),
             Self::Webroot(path) => write!(f, "http-01, files under {}", path.display()),
             Self::AlpnListen(address) => write!(f, "tls-alpn-01, listening on {address}"),
-            Self::Dns(provider) => write!(f, "dns-01, DNS provider {}", provider.name()),
+            Self::Dns {
+                provider,
+                check_propagation,
+                ..
+            } => {
+                write!(f, "dns-01, DNS provider {}", provider.name())?;
+                if !check_propagation {
+                    f.write_str(", without the propagation check")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -100,9 +119,18 @@ impl ChallengeSetup {
                     SolverSet::new().with_solver(TlsAlpn01Solver::new(&resolver, reaper.clone()));
                 (Some(Listener::Alpn { address, resolver }), solvers)
             }
-            ChallengeMethod::Dns(provider) => (
+            ChallengeMethod::Dns {
+                provider,
+                zone_locator,
+                check_propagation,
+            } => (
                 None,
-                SolverSet::new().with_solver(Dns01Solver::new(provider, reaper.clone())),
+                SolverSet::new().with_solver(dns01_solver(
+                    provider,
+                    &reaper,
+                    zone_locator,
+                    check_propagation,
+                )),
             ),
         };
         let setup = Self {
@@ -159,6 +187,38 @@ impl ChallengeSetup {
             None => {}
         }
         self.reaper.flush().await;
+    }
+}
+
+/// Builds the zone locator for DNS-01 on the given recursive resolvers, or on the system's if
+/// there are none.
+pub(crate) fn zone_locator(resolvers: &[ResolverAddress]) -> Result<Arc<ZoneLocator>, CliError> {
+    let locator = if resolvers.is_empty() {
+        ZoneLocator::from_system_config()
+    } else {
+        let addresses: Vec<SocketAddr> = resolvers
+            .iter()
+            .copied()
+            .map(ResolverAddress::get)
+            .collect();
+        ZoneLocator::with_nameservers(&addresses)
+    };
+    locator.map(Arc::new).map_err(CliError::DnsResolver)
+}
+
+/// A DNS-01 solver that publishes each record at the end of the CNAME chain of its name and, if
+/// `check_propagation`, waits until every authoritative name server of the zone serves it.
+pub(crate) fn dns01_solver(
+    provider: DynDnsProvider,
+    reaper: &CleanupReaper,
+    zone_locator: Arc<ZoneLocator>,
+    check_propagation: bool,
+) -> Dns01Solver {
+    let solver = Dns01Solver::new(provider, reaper.clone());
+    if check_propagation {
+        solver.with_propagation_check(zone_locator)
+    } else {
+        solver.with_zone_locator(zone_locator)
     }
 }
 

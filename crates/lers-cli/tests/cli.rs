@@ -338,6 +338,8 @@ fn issue_and_renew_help_list_the_challenge_options() {
         "--webroot",
         "--alpn-listen",
         "--dns-provider",
+        "--dns-resolver",
+        "--dns-skip-propagation-check",
         "--preferred-chain",
         "--force",
     ];
@@ -470,6 +472,32 @@ async fn issue_checks_its_inputs_before_contacting_the_ca() -> TestResult {
         run.stderr
     );
     assert!(run.stderr.contains("--force"), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn dns_options_apply_only_to_dns01() -> TestResult {
+    let dir = TempDir::new()?;
+    let storage = path_str(dir.path())?;
+    for option in [
+        ["--dns-resolver", "192.0.2.53"].as_slice(),
+        &["--dns-skip-propagation-check"],
+    ] {
+        let run = lers(
+            &[
+                ["cert", "issue", "-d", "example.com", "--storage", storage].as_slice(),
+                option,
+            ]
+            .concat(),
+        );
+        assert!(!run.success);
+        assert!(
+            run.stderr
+                .contains(&format!("`{}` applies only to dns-01", option[0])),
+            "{}",
+            run.stderr
+        );
+    }
     Ok(())
 }
 

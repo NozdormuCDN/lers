@@ -69,7 +69,7 @@ lers-http.workspace = true
 roxmltree.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
 toml.workspace = true
 
 [[test]]
