@@ -8,9 +8,9 @@ use crate::sealed::Sealed;
 
 /// State marker for [`AcmeClient`](crate::AcmeClient).
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` 不是 `AcmeClient` 的状态 / `{Self}` is not an `AcmeClient` state",
-    label = "这里需要 `Unregistered` 或 `AccountBound` / expected `Unregistered` or `AccountBound`",
-    note = "状态只能由 `connect`、`register_account`、`restore_account` 转换得到，不能在 lers-core 之外实现 / states are produced by `connect`, `register_account` and `restore_account` and cannot be implemented outside lers-core"
+    message = "`{Self}` is not an `AcmeClient` state",
+    label = "expected `Unregistered` or `AccountBound`",
+    note = "`connect`, `register_account` and `restore_account` produce the states, which cannot be implemented outside lers-core"
 )]
 pub trait ClientState: Sealed {}
 

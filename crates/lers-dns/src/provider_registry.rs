@@ -9,8 +9,8 @@ use crate::provider_config::ProviderConfig;
 
 /// DNS provider that [`ProviderRegistry`] can build by name from configuration.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` 没有实现 `ConfigurableProvider`，不能注册到 `ProviderRegistry` / `{Self}` cannot be built from configuration",
-    note = "声明 `KIND`、`DESCRIPTION` 与可反序列化的 `Config` 类型，并实现 `from_config` / declare `KIND`, `DESCRIPTION`, a deserializable `Config` and implement `from_config`"
+    message = "`{Self}` cannot be built from configuration by a `ProviderRegistry`",
+    note = "declare `KIND`, `DESCRIPTION` and a deserializable `Config`, and implement `from_config`"
 )]
 pub trait ConfigurableProvider: DnsProvider + Sized + 'static {
     /// Kind name that config files use to refer to this provider, e.g. `exec`.

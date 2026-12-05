@@ -6,7 +6,8 @@ use crate::storage_error::StorageError;
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot store renewal state",
     label = "a renewal state store is required here",
-    note = "built-in stores: `MemoryStore`, `FsStore`"
+    note = "implement `load_renewal_state` and `save_renewal_state`",
+    note = "built-in stores: `MemoryStore` and `FsStore`"
 )]
 pub trait RenewalStateStore: Send + Sync {
     /// Loads the renewal state of a certificate, returning `Ok(None)` if none was saved.
