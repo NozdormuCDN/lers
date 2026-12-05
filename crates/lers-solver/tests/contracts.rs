@@ -3,11 +3,14 @@
 
 use std::error::Error;
 use std::future;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use lers_dns::{DnsError, DnsProvider, DynDnsProvider, MemoryDnsProvider};
+use lers_dns::{
+    DnsError, DnsProvider, DynDnsProvider, MemoryDnsProvider, Propagation, ZoneLocator,
+};
 use lers_proto::{
     ACME_TLS_ALPN_PROTOCOL, ChallengeToken, ChallengeType, Dns01TxtValue, DnsName, Fqdn,
     JwkThumbprint, SubjectId,
@@ -26,6 +29,7 @@ use rustls::{
     CertificateError, ClientConfig, ClientConnection, Connection, DigitallySignedStruct,
     ServerConfig, ServerConnection, SignatureScheme,
 };
+use tokio::net::UdpSocket;
 use tokio::time;
 use x509_parser::extensions::GeneralName;
 
@@ -220,6 +224,111 @@ async fn cancellation_inside_present_still_cleans_up() {
         memory.is_empty().await,
         "the lease is created before the provider call, so cancellation still cleans up"
     );
+}
+
+/// Memory provider that declares a short propagation timeout.
+#[derive(Debug)]
+struct QuickPropagation {
+    records: MemoryDnsProvider,
+}
+
+impl DnsProvider for QuickPropagation {
+    fn name(&self) -> &'static str {
+        "quick"
+    }
+
+    fn propagation(&self) -> Propagation {
+        Propagation {
+            timeout: Duration::from_millis(300),
+            polling_interval: Duration::from_millis(50),
+            ttl: 60,
+        }
+    }
+
+    async fn present(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
+        self.records.present(fqdn, value).await
+    }
+
+    async fn cleanup(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
+        self.records.cleanup(fqdn, value).await
+    }
+}
+
+/// Starts a DNS server on 127.0.0.1 that answers CNAME queries with NXDOMAIN, so that names have
+/// no CNAME, and refuses every other query.
+async fn refusing_dns_server() -> Result<SocketAddr, Box<dyn Error>> {
+    const CNAME: u16 = 5;
+    const NXDOMAIN: u8 = 3;
+    const REFUSED: u8 = 5;
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = socket.local_addr()?;
+    tokio::spawn(async move {
+        let mut message = [0; 1024];
+        while let Ok((length, peer)) = socket.recv_from(&mut message).await {
+            let Some(query_type) = query_type(&message[..length]) else {
+                continue;
+            };
+            // Turn the query into its response: set QR and the response code.
+            message[2] |= 0x80;
+            let code = if query_type == CNAME {
+                NXDOMAIN
+            } else {
+                REFUSED
+            };
+            message[3] = (message[3] & 0xf0) | code;
+            if socket.send_to(&message[..length], peer).await.is_err() {
+                return;
+            }
+        }
+    });
+    Ok(address)
+}
+
+/// The type of the first question of a DNS query.
+fn query_type(message: &[u8]) -> Option<u16> {
+    // The question follows the 12-byte header: a name made of length-prefixed labels, a zero
+    // length, then the type.
+    let mut position = 12;
+    loop {
+        let length = usize::from(*message.get(position)?);
+        position += 1;
+        if length == 0 {
+            let bytes = message.get(position..position + 2)?;
+            return Some(u16::from_be_bytes([bytes[0], bytes[1]]));
+        }
+        position += length;
+    }
+}
+
+#[tokio::test]
+async fn records_that_do_not_propagate_fail_the_setup_and_are_cleaned_up()
+-> Result<(), Box<dyn Error>> {
+    let resolver = refusing_dns_server().await?;
+    let memory = MemoryDnsProvider::new();
+    let reaper = CleanupReaper::spawn(ReaperOptions::default());
+    let provider = QuickPropagation {
+        records: memory.clone(),
+    };
+    let solver = Dns01Solver::new(DynDnsProvider::new(provider), reaper.clone())
+        .with_propagation_check(Arc::new(ZoneLocator::with_nameservers(&[resolver])?));
+
+    let error = solver
+        .present(&challenge_for("www.example.com"))
+        .await
+        .expect_err("the zone of the record cannot be found");
+    assert!(
+        matches!(&error, SolverError::PropagationTimeout { record, timeout, reason }
+            if record == "_acme-challenge.www.example.com."
+                && *timeout == Duration::from_millis(300)
+                && reason.starts_with("failed to resolve `_acme-challenge.www.example.com.`")),
+        "{error}"
+    );
+    reaper.flush().await;
+    assert!(
+        memory.is_empty().await,
+        "a record that did not propagate must be cleaned up"
+    );
+    Ok(())
 }
 
 #[tokio::test]

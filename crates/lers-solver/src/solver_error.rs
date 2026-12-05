@@ -59,6 +59,20 @@ pub enum SolverError {
         #[source]
         source: io::Error,
     },
+    /// A DNS-01 record did not reach every authoritative name server of its zone in time.
+    #[error(
+        "TXT record `{record}` did not reach every authoritative name server within {timeout:?}: \
+         {reason}"
+    )]
+    PropagationTimeout {
+        /// Name of the record.
+        record: String,
+        /// How long the solver waited: the DNS provider's propagation timeout.
+        timeout: Duration,
+        /// Outcome of the last check: the name server that does not serve the record yet, or why
+        /// the check failed.
+        reason: String,
+    },
     /// DNS provider error.
     #[error(transparent)]
     Dns(#[from] DnsError),

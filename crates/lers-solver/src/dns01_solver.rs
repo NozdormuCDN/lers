@@ -1,8 +1,11 @@
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
-use lers_dns::{ConcurrencyPolicy, DynDnsProvider, ZoneLocator};
+use lers_dns::{
+    ConcurrencyPolicy, DnsError, DynDnsProvider, Propagation, TxtRecordStatus, ZoneLocator,
+};
 use lers_proto::{ChallengeType, Dns01TxtValue, Fqdn};
+use tokio::time::{self, Instant};
 
 use crate::challenge_context::ChallengeContext;
 use crate::challenge_lease::ChallengeLease;
@@ -24,6 +27,8 @@ pub struct Dns01Solver {
     limiter: ConcurrencyLimiter,
     reaper: CleanupReaper,
     zone_locator: Option<Arc<ZoneLocator>>,
+    /// Whether setup waits until every authoritative name server serves the record.
+    check_propagation: bool,
 }
 
 impl Dns01Solver {
@@ -35,6 +40,7 @@ impl Dns01Solver {
             limiter: ConcurrencyLimiter::new(),
             reaper,
             zone_locator: None,
+            check_propagation: false,
         }
     }
 
@@ -54,6 +60,21 @@ impl Dns01Solver {
     #[must_use]
     pub fn with_zone_locator(mut self, zone_locator: Arc<ZoneLocator>) -> Self {
         self.zone_locator = Some(zone_locator);
+        self
+    }
+
+    /// Does what [`with_zone_locator`](Self::with_zone_locator) does, and after publishing each
+    /// record, waits until every authoritative name server of its zone serves it.
+    ///
+    /// The CA may ask any of these name servers, so asking it to validate earlier can make the
+    /// challenge fail. The solver asks them every `polling_interval` of the provider's
+    /// [`Propagation`] settings, until `timeout` has passed; the first check always runs to its
+    /// end. If the record does not reach every name server in time, setup fails with
+    /// [`SolverError::PropagationTimeout`] and the record is cleaned up.
+    #[must_use]
+    pub fn with_propagation_check(mut self, zone_locator: Arc<ZoneLocator>) -> Self {
+        self.zone_locator = Some(zone_locator);
+        self.check_propagation = true;
         self
     }
 
@@ -111,14 +132,73 @@ impl ChallengeSolver for Dns01Solver {
             }),
             self.reaper.clone(),
         );
-        match self.provider.present(&record, &value).await {
-            Ok(()) => Ok(lease),
-            Err(error) => {
-                // Partial state may have been written; let the background reaper clean it up.
+        if let Err(error) = self.provider.present(&record, &value).await {
+            // Partial state may have been written; let the background reaper clean it up.
+            drop(lease);
+            return Err(error.into());
+        }
+        if self.check_propagation
+            && let Some(locator) = &self.zone_locator
+        {
+            let check = || locator.check_txt_record(&record, &value);
+            if let Err(error) =
+                wait_until_propagated(&record, self.provider.propagation(), check).await
+            {
+                // The CA could miss the record; let the background reaper clean it up.
                 drop(lease);
-                Err(error.into())
+                return Err(error);
             }
         }
+        Ok(lease)
+    }
+}
+
+/// Runs `check` every polling interval of `propagation` until it reports the record as
+/// propagated, for at most the propagation timeout. The first check always runs to its end.
+async fn wait_until_propagated<F, Fut>(
+    record: &Fqdn,
+    propagation: Propagation,
+    mut check: F,
+) -> Result<(), SolverError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<TxtRecordStatus, DnsError>>,
+{
+    let started = Instant::now();
+    let mut reason = match check().await {
+        Ok(TxtRecordStatus::Propagated) => return Ok(()),
+        Ok(status) => status.to_string(),
+        Err(error) => error.to_string(),
+    };
+    tracing::info!(
+        %record,
+        %reason,
+        timeout = ?propagation.timeout,
+        "waiting until every authoritative name server serves the record"
+    );
+    let polls = async {
+        loop {
+            time::sleep(propagation.polling_interval).await;
+            reason = match check().await {
+                Ok(TxtRecordStatus::Propagated) => return,
+                Ok(status) => status.to_string(),
+                Err(error) => error.to_string(),
+            };
+            tracing::debug!(%record, %reason, "the record has not propagated yet");
+        }
+    };
+    let remaining = propagation.timeout.saturating_sub(started.elapsed());
+    let outcome = time::timeout(remaining, polls).await;
+    match outcome {
+        Ok(()) => {
+            tracing::debug!(%record, "every authoritative name server serves the record");
+            Ok(())
+        }
+        Err(_) => Err(SolverError::PropagationTimeout {
+            record: record.to_string(),
+            timeout: propagation.timeout,
+            reason,
+        }),
     }
 }
 
@@ -150,5 +230,114 @@ impl Debug for TxtRecordCleanup {
             .field("provider", &self.provider.name())
             .field("record", &self.record.as_str())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::future;
+    use std::time::Duration;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    /// Nine seconds, so that the timeout never coincides with a poll.
+    const PROPAGATION: Propagation = Propagation {
+        timeout: Duration::from_secs(9),
+        polling_interval: Duration::from_secs(2),
+        ttl: 120,
+    };
+
+    fn record() -> Result<Fqdn, DnsError> {
+        Ok(Fqdn::try_new("_acme-challenge.example.com.")?)
+    }
+
+    fn pending() -> Result<TxtRecordStatus, DnsError> {
+        Ok(TxtRecordStatus::Pending {
+            nameserver: Fqdn::try_new("ns1.example.com.")?,
+            values: Vec::new(),
+        })
+    }
+
+    fn refused() -> DnsError {
+        DnsError::Resolve {
+            name: "example.com.".to_owned(),
+            message: "refused".to_owned(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_a_polling_interval_between_checks() -> TestResult {
+        let mut outcomes = vec![pending(), Err(refused()), Ok(TxtRecordStatus::Propagated)];
+        outcomes.reverse();
+        let started = Instant::now();
+        wait_until_propagated(&record()?, PROPAGATION, || {
+            future::ready(outcomes.pop().unwrap_or_else(|| Err(refused())))
+        })
+        .await?;
+        assert!(outcomes.is_empty(), "the third check finds the record");
+        assert_eq!(started.elapsed(), Duration::from_secs(4));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_at_the_timeout_with_the_last_reason() -> TestResult {
+        let started = Instant::now();
+        let mut checks = 0;
+        let error = wait_until_propagated(&record()?, PROPAGATION, || {
+            checks += 1;
+            future::ready(if checks < 3 {
+                pending()
+            } else {
+                Err(refused())
+            })
+        })
+        .await
+        .expect_err("the record never propagates");
+        assert_eq!(checks, 5, "checks at 0, 2, 4, 6 and 8 seconds");
+        assert_eq!(started.elapsed(), PROPAGATION.timeout);
+        assert_eq!(
+            error.to_string(),
+            "TXT record `_acme-challenge.example.com.` did not reach every authoritative name \
+             server within 9s: failed to resolve `example.com.`: refused"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_check_runs_to_its_end_and_later_ones_stop_at_the_timeout() -> TestResult {
+        let slow = Duration::from_secs(20);
+        let started = Instant::now();
+        wait_until_propagated(&record()?, PROPAGATION, || async move {
+            time::sleep(slow).await;
+            Ok(TxtRecordStatus::Propagated)
+        })
+        .await?;
+        assert_eq!(started.elapsed(), slow);
+
+        let started = Instant::now();
+        let mut checks = 0;
+        let error = wait_until_propagated(&record()?, PROPAGATION, || {
+            checks += 1;
+            let first = checks == 1;
+            async move {
+                if first {
+                    return pending();
+                }
+                time::sleep(slow).await;
+                Ok(TxtRecordStatus::Propagated)
+            }
+        })
+        .await
+        .expect_err("the second check outlasts the timeout");
+        assert_eq!(started.elapsed(), PROPAGATION.timeout);
+        assert!(
+            matches!(&error, SolverError::PropagationTimeout { reason, .. }
+                if reason == "name server `ns1.example.com.` serves no TXT record at the name"),
+            "{error}"
+        );
+        Ok(())
     }
 }
