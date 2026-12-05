@@ -1,5 +1,6 @@
-use std::fs;
+use std::fs::{self, OpenOptions, TryLockError};
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -19,6 +20,7 @@ use crate::certificate_bundle::CertificateBundle;
 use crate::renewal_state::RenewalState;
 use crate::renewal_state_store::RenewalStateStore;
 use crate::storage_error::StorageError;
+use crate::storage_lock::StorageLock;
 use crate::stored_account::StoredAccount;
 #[cfg(feature = "mtc")]
 use crate::stored_alternate::StoredAlternate;
@@ -32,6 +34,7 @@ const PENDING_ACCOUNT_KEY_FILE: &str = "pending-account.key";
 const CHAIN_FILE: &str = "fullchain.pem";
 const PRIVATE_KEY_FILE: &str = "privkey.pem";
 const RENEWAL_STATE_FILE: &str = "renewal.json";
+const LOCK_FILE: &str = "lock";
 #[cfg(feature = "mtc")]
 const CREDENTIALS_FILE: &str = "credentials.pem";
 #[cfg(feature = "mtc")]
@@ -45,13 +48,14 @@ const ALTERNATES_FILE: &str = "alternates.json";
 /// │                                 ├── account.json           0o600
 /// │                                 ├── account.key            0o600
 /// │                                 └── pending-account.key    0o600, during a key rollover
-/// └── certificates/<cert>/                                 dir 0o755
-///     ├── current -> versions/<version>/
-///     │              ├── fullchain.pem                         0o644
-///     │              ├── privkey.pem                           0o600
-///     │              ├── credentials.pem                       0o644, with the `mtc` feature
-///     │              └── alternates.json                       0o644, with the `mtc` feature
-///     └── renewal.json                                         0o600
+/// ├── certificates/<cert>/                                 dir 0o755
+/// │   ├── current -> versions/<version>/
+/// │   │              ├── fullchain.pem                         0o644
+/// │   │              ├── privkey.pem                           0o600
+/// │   │              ├── credentials.pem                       0o644, with the `mtc` feature
+/// │   │              └── alternates.json                       0o644, with the `mtc` feature
+/// │   └── renewal.json                                         0o600
+/// └── lock                                                     0o600, see `try_lock`
 /// ```
 ///
 /// With the `mtc` feature, a certificate that came with certificate properties or optional
@@ -70,6 +74,9 @@ const ALTERNATES_FILE: &str = "alternates.json";
 /// The [`RenewalState`] of a certificate is replaced in place with the same temporary file and
 /// `rename` steps. It is private because failure messages can quote output of DNS hooks. Blocking
 /// I/O runs in `spawn_blocking`.
+///
+/// Processes that change the same directory take its lock first; see
+/// [`try_lock`](Self::try_lock).
 #[derive(Clone, Debug)]
 pub struct FsStore {
     root: PathBuf,
@@ -125,6 +132,39 @@ impl FsStore {
     #[must_use]
     pub fn account_path(&self, id: &AccountId) -> PathBuf {
         self.account_dir(id).current_link()
+    }
+
+    /// Takes the exclusive lock on the storage directory without waiting, creating the directory
+    /// and its lock file (`lock`) if needed.
+    ///
+    /// Processes that change the same directory, such as the `lers` commands and the daemon,
+    /// take the lock first, so that they never change it at the same time. Reading needs no
+    /// lock, because every change becomes visible atomically. The lock lasts until the returned
+    /// [`StorageLock`] is dropped or the process ends, even if it crashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Locked`] if another holder has the lock, and
+    /// [`StorageError::Io`] if the lock file cannot be created or locked.
+    pub async fn try_lock(&self) -> Result<StorageLock, StorageError> {
+        let root = self.root.clone();
+        blocking(move || {
+            versioned_dir::create_dir_all(&root, Visibility::Shared)?;
+            let path = root.join(LOCK_FILE);
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(Visibility::Private.file_mode())
+                .open(&path)
+                .map_err(|error| versioned_dir::io_error(&path, error))?;
+            match file.try_lock() {
+                Ok(()) => Ok(StorageLock::new(file)),
+                Err(TryLockError::WouldBlock) => Err(StorageError::Locked { path: root }),
+                Err(TryLockError::Error(error)) => Err(versioned_dir::io_error(&path, error)),
+            }
+        })
+        .await
     }
 
     fn certificate_base(&self, name: &CertName) -> PathBuf {

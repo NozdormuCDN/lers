@@ -41,6 +41,13 @@ pub enum StorageError {
         /// Description of the failure.
         reason: String,
     },
+    /// Another process holds the lock on the storage directory; see
+    /// [`FsStore::try_lock`](crate::FsStore::try_lock).
+    #[error("storage directory `{}` is in use by another process", .path.display())]
+    Locked {
+        /// The storage directory.
+        path: PathBuf,
+    },
     /// Serializing metadata failed.
     #[error("failed to serialize metadata")]
     Encode(#[source] serde_json::Error),

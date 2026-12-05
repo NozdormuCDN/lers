@@ -403,6 +403,39 @@ mod fs_store {
     }
 
     #[tokio::test]
+    async fn the_lock_keeps_out_other_holders_until_it_is_dropped() {
+        let root = tempfile::tempdir().expect("temporary directory must be created");
+        let path = root.path().join("store");
+        let store = FsStore::new(&path);
+        let lock = store
+            .try_lock()
+            .await
+            .expect("the first holder must get the lock");
+        assert_eq!(
+            mode_of(&path.join("lock")),
+            0o600,
+            "only the owner may open the lock file"
+        );
+
+        let other = FsStore::new(&path);
+        match other.try_lock().await {
+            Err(error @ StorageError::Locked { .. }) => assert_eq!(
+                error.to_string(),
+                format!(
+                    "storage directory `{}` is in use by another process",
+                    path.display()
+                )
+            ),
+            result => panic!("a second holder must be refused: {result:?}"),
+        }
+        drop(lock);
+        let _lock = other
+            .try_lock()
+            .await
+            .expect("the lock must be free once it is dropped");
+    }
+
+    #[tokio::test]
     async fn round_trip_aligns_file_times_with_not_before() {
         let root = tempfile::tempdir().expect("temporary directory must be created");
         let store = FsStore::new(root.path());

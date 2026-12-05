@@ -36,7 +36,7 @@ deploy hooks.
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates; ML-DSA certificate keys with the `ml-dsa` feature |
 | `lers-dns` | `DnsProvider` trait, provider registry, zone discovery and a check that asks a zone's authoritative name servers for a TXT record; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; a DNS-01 solver that waits until the authoritative name servers serve each record; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
-| `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore`; certificate properties, optional alternate chains and PEM credential lists with the `mtc` feature |
+| `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore` with its directory lock; certificate properties, optional alternate chains and PEM credential lists with the `mtc` feature |
 | `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload; Merkle Tree Certificate downloads, including the landmark-relative certificate, with the `mtc` feature |
 | `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands; Merkle Tree Certificates with the `mtc` feature |
 

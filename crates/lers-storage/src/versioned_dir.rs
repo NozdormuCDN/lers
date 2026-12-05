@@ -30,7 +30,7 @@ pub(crate) enum Visibility {
 }
 
 impl Visibility {
-    fn file_mode(self) -> u32 {
+    pub(crate) fn file_mode(self) -> u32 {
         match self {
             Self::Private => 0o600,
             Self::Shared => 0o644,
