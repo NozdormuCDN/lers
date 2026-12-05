@@ -2,7 +2,7 @@
 use lers_proto::CertificatePath;
 use lers_proto::{AriCertId, RenewalInfo};
 use lers_storage::{CertMetadata, StorageError};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 #[cfg(feature = "mtc")]
 use url::Url;
 
@@ -49,6 +49,16 @@ pub enum RenewalEvent<'event> {
     StateNotSaved {
         /// Cause of the failure.
         error: &'event StorageError,
+    },
+    /// The policy's [`renew_before`](crate::RenewalPolicy::renew_before) is not shorter than the
+    /// certificate's lifetime, which would make every new certificate due at once, so the
+    /// certificate is renewed by [`remaining_percent`](crate::RenewalPolicy::remaining_percent)
+    /// instead. Reported by every check of such a certificate.
+    RenewBeforeIgnored {
+        /// The policy's lead time.
+        renew_before: Duration,
+        /// The certificate's lifetime.
+        lifetime: Duration,
     },
     /// The CA's ARI response was fetched (RFC 9773).
     RenewalInfoFetched {

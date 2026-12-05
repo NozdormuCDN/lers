@@ -502,6 +502,34 @@ fn dns_options_apply_only_to_dns01() -> TestResult {
 }
 
 #[tokio::test]
+async fn commands_that_change_the_storage_refuse_to_run_while_it_is_locked() -> TestResult {
+    let dir = TempDir::new()?;
+    let storage = path_str(dir.path())?;
+    let lock = FsStore::new(dir.path()).try_lock().await?;
+    for args in [
+        ["cert", "renew", "--storage", storage].as_slice(),
+        &["account", "info", "--storage", storage],
+    ] {
+        let run = lers(args);
+        assert!(!run.success, "{args:?}");
+        assert!(
+            run.stderr.contains("lers::storage::locked"),
+            "{}",
+            run.stderr
+        );
+        assert!(run.stderr.contains("try again once"), "{}", run.stderr);
+    }
+    // Reading needs no lock.
+    let run = lers(&["cert", "inspect", "--storage", storage]);
+    assert!(run.success, "{}", run.stderr);
+
+    drop(lock);
+    let run = lers(&["cert", "renew", "--storage", storage]);
+    assert!(run.success, "{}", run.stderr);
+    Ok(())
+}
+
+#[tokio::test]
 async fn issue_reads_dns_provider_settings_from_files() -> TestResult {
     let dir = TempDir::new()?;
     let store = FsStore::new(dir.path());

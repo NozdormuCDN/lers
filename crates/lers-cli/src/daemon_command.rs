@@ -91,22 +91,15 @@ async fn log_event(event: &DaemonEvent<'_>) {
             tls_alpn01 = tls_alpn01.map(field::display),
             "daemon started"
         ),
-        DaemonEvent::AccountRestored { tenant, url } => {
-            tracing::info!(%tenant, account = %url, "account restored");
-        }
-        DaemonEvent::AccountRegistered { tenant, url } => {
-            tracing::info!(%tenant, account = %url, "account registered and saved");
-        }
-        DaemonEvent::TenantFailed {
-            tenant,
-            error,
-            retry_at,
-        } => tracing::error!(
-            %tenant,
-            error = *error as &dyn Error,
-            retry_at = %report::rfc3339(*retry_at),
-            "cannot connect the account; its certificates wait"
-        ),
+        DaemonEvent::StorageBusy
+        | DaemonEvent::StorageLockFailed { .. }
+        | DaemonEvent::AccountChanged { .. }
+        | DaemonEvent::AccountUnreadable { .. }
+        | DaemonEvent::AccountRestored { .. }
+        | DaemonEvent::AccountRegistered { .. }
+        | DaemonEvent::ContactUpdated { .. }
+        | DaemonEvent::ContactNotUpdated { .. }
+        | DaemonEvent::TenantFailed { .. } => log_account_event(event),
         DaemonEvent::Renewal(event) => renewal_log::log_renewal_event(event),
         DaemonEvent::RenewalScheduled { at, reason } => tracing::info!(
             at = %report::rfc3339(*at),
@@ -124,8 +117,8 @@ async fn log_event(event: &DaemonEvent<'_>) {
         ),
         DaemonEvent::DueAfterRenewal { next_check } => tracing::warn!(
             next_check = %report::rfc3339(*next_check),
-            "the new certificate is due for renewal already; check the renewal settings, such \
-             as renew_before_days against the certificate lifetime"
+            "the new certificate is due for renewal already; check the system clock and the \
+             CA's ARI window"
         ),
         DaemonEvent::BackoffLifted => {
             tracing::info!("lifted the delay that earlier failures put on the next attempt");
@@ -160,5 +153,57 @@ async fn log_event(event: &DaemonEvent<'_>) {
         DaemonEvent::CleanupSkipped => {
             tracing::warn!("second shutdown signal received; some challenge records may remain");
         }
+    }
+}
+
+/// Logs the events of a round before the certificate checks: the storage lock and the tenants'
+/// accounts.
+fn log_account_event(event: &DaemonEvent<'_>) {
+    match event {
+        DaemonEvent::StorageBusy => tracing::info!(
+            "another lers process is changing the storage directory; waiting until it has finished"
+        ),
+        DaemonEvent::StorageLockFailed { error, retry_at } => tracing::error!(
+            error = *error as &dyn Error,
+            retry_at = %report::rfc3339(*retry_at),
+            "cannot lock the storage directory; skipping this round"
+        ),
+        DaemonEvent::AccountChanged { tenant } => tracing::info!(
+            %tenant,
+            "the saved account changed, as after `lers account key-rollover`; connecting again"
+        ),
+        DaemonEvent::AccountUnreadable { tenant, error } => tracing::warn!(
+            %tenant,
+            error = *error as &dyn Error,
+            "cannot read the saved account; keeping the connected one"
+        ),
+        DaemonEvent::AccountRestored { tenant, url } => {
+            tracing::info!(%tenant, account = %url, "account restored");
+        }
+        DaemonEvent::AccountRegistered { tenant, url } => {
+            tracing::info!(%tenant, account = %url, "account registered and saved");
+        }
+        DaemonEvent::ContactUpdated { tenant, contact } => tracing::info!(
+            %tenant,
+            contact = %report::join(contact.iter()),
+            "updated the account's contact from the configuration"
+        ),
+        DaemonEvent::ContactNotUpdated { tenant, error } => tracing::warn!(
+            %tenant,
+            error = *error as &dyn Error,
+            "cannot update the account's contact; trying again when the account connects again, \
+             as after a reload (SIGHUP)"
+        ),
+        DaemonEvent::TenantFailed {
+            tenant,
+            error,
+            retry_at,
+        } => tracing::error!(
+            %tenant,
+            error = *error as &dyn Error,
+            retry_at = %report::rfc3339(*retry_at),
+            "cannot connect the account; its certificates wait"
+        ),
+        _ => tracing::debug!(?event, "daemon event"),
     }
 }

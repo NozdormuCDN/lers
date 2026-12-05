@@ -53,7 +53,8 @@ use crate::renewal_timing;
 ///
 /// The renewer holds no state of its own: everything lives in the store and the managed
 /// certificates, and every decision reads the current time. Two renewers must not manage the
-/// same certificate in the same store at the same time.
+/// same certificate in the same store at the same time; processes that share the directory of an
+/// `FsStore` take its lock first (`FsStore::try_lock`).
 #[derive(Clone, Debug)]
 pub struct Renewer<S> {
     store: S,
@@ -313,6 +314,16 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             self.save_state(&name, &state, &on_event).await;
         }
 
+        if let Some(metadata) = metadata
+            && let Some(renew_before) = self.policy.renew_before
+            && self.policy.ignores_renew_before(metadata)
+        {
+            on_event(&RenewalEvent::RenewBeforeIgnored {
+                renew_before,
+                lifetime: metadata.lifetime(),
+            })
+            .await;
+        }
         let now = OffsetDateTime::now_utc();
         let action = match metadata {
             None => PlannedAction::Issue,

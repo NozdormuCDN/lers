@@ -1355,6 +1355,39 @@ fn renewal_threshold_defaults_to_a_third_of_the_lifetime() -> TestResult {
 }
 
 #[test]
+fn lead_times_not_shorter_than_the_lifetime_are_ignored() -> TestResult {
+    let start = issued_at()?;
+    let cert = metadata(start, 6 * DAY)?;
+    let by_percentage = RenewalDecision::RenewAt {
+        at: start + 6 * DAY - (6 * DAY) * 33 / 100,
+        reason: RenewalReason::Threshold,
+    };
+    for renew_before in [6 * DAY, 30 * DAY] {
+        let policy = RenewalPolicy {
+            renew_before: Some(renew_before),
+            ..RenewalPolicy::default()
+        };
+        assert!(policy.ignores_renew_before(&cert), "{renew_before}");
+        assert_eq!(policy.decide(&cert, None, start, 0), by_percentage);
+    }
+
+    let shorter = RenewalPolicy {
+        renew_before: Some(5 * DAY),
+        ..RenewalPolicy::default()
+    };
+    assert!(!shorter.ignores_renew_before(&cert));
+    assert_eq!(
+        shorter.decide(&cert, None, start, 0),
+        RenewalDecision::RenewAt {
+            at: start + DAY,
+            reason: RenewalReason::Threshold
+        }
+    );
+    assert!(!RenewalPolicy::default().ignores_renew_before(&cert));
+    Ok(())
+}
+
+#[test]
 fn renewal_prefers_a_point_inside_the_ari_window() -> TestResult {
     let start = issued_at()?;
     let cert = metadata(start, 90 * DAY)?;

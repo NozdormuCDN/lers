@@ -39,7 +39,8 @@ dns_propagation_check = true
 # total lifetime (1 to 99).
 remaining_percent = 33
 # Alternatively, renew a fixed number of days before expiry; this takes precedence over the
-# percentage:
+# percentage, except for certificates whose lifetime is not longer, which lers renews by the
+# percentage with a warning:
 # renew_before_days = 30
 # prefer: use the CA's ARI suggested window (RFC 9773) when available; ignore: use only the local
 # threshold.

@@ -58,7 +58,7 @@ impl IssueArgs {
         self.challenge.check_subjects(&self.domains)?;
         let (first, others) = self.domains.split_first().ok_or(CliError::NoSubjects)?;
         let name = CertName::from_subject(first);
-        let store = self.storage.store();
+        let (store, _lock) = self.storage.lock().await?;
         if !self.force && store.load_certificate(&name).await?.is_some() {
             return Err(CliError::CertificateExists { name });
         }

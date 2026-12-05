@@ -7,7 +7,8 @@
 //!   CA's ARI window and consecutive failures.
 //! - [`MemoryStore`]: in-process storage.
 //! - [`FsStore`] (Unix): file storage with versioned directories and atomic switching; private
-//!   key files are `0o600` from the moment they are created.
+//!   key files are `0o600` from the moment they are created. A [`StorageLock`] keeps processes
+//!   that change the same directory from doing so at the same time.
 //!
 //! With the `mtc` feature, a [`CertificateBundle`] also keeps the certificate properties and the
 //! optional alternate chains ([`StoredAlternate`]) of a Merkle Tree Certificate, such as its
@@ -28,6 +29,8 @@ mod renewal_state;
 mod renewal_state_store;
 mod safe_name;
 mod storage_error;
+#[cfg(unix)]
+mod storage_lock;
 mod stored_account;
 #[cfg(feature = "mtc")]
 mod stored_alternate;
@@ -48,6 +51,8 @@ pub use renewal_state::AlternateDownload;
 pub use renewal_state::{RenewalFailure, RenewalState};
 pub use renewal_state_store::RenewalStateStore;
 pub use storage_error::StorageError;
+#[cfg(unix)]
+pub use storage_lock::StorageLock;
 pub use stored_account::StoredAccount;
 #[cfg(feature = "mtc")]
 pub use stored_alternate::StoredAlternate;

@@ -24,7 +24,7 @@ use lers_storage::{AccountId, AccountStore, FsStore, StoredAccount};
 use secrecy::ExposeSecret;
 use tempfile::TempDir;
 
-use crate::common::{TestResult, lers, path_str};
+use crate::common::{Run, TestResult, lers, path_str};
 
 /// Pebble's root certificate, which also issued the certificate of its ACME server.
 const MINICA: &str = concat!(
@@ -440,6 +440,99 @@ deploy_hook = "record"
         "the deploy hook runs only for new certificates"
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Pebble: docker compose -f docker-compose.pebble.yml up -d"]
+fn pebble_daemon_follows_key_rollovers_and_contact_changes() -> TestResult {
+    let dir = TempDir::new()?;
+    let storage = dir.path().join("storage");
+    let config = dir.path().join("lers.toml");
+    // Without certificates, each round of the daemon only connects the account.
+    let write_config = |contact: &str| -> TestResult {
+        fs::write(
+            &config,
+            format!(
+                r#"[daemon]
+storage = "{storage}"
+check_interval_secs = 1
+
+[[tenant]]
+name = "corp"
+directory = "pebble"
+ca_bundle = "{MINICA}"
+contact = ["{contact}"]
+terms_of_service = "agreed"
+"#,
+                storage = path_str(&storage)?,
+            ),
+        )?;
+        Ok(())
+    };
+    let account = |args: &[&str]| -> Result<Run, Box<dyn Error>> {
+        Ok(lers_when_unlocked(
+            &[
+                &["account"],
+                args,
+                &[
+                    "-a",
+                    "corp",
+                    "--ca-bundle",
+                    MINICA,
+                    "--storage",
+                    path_str(&storage)?,
+                ],
+            ]
+            .concat(),
+        ))
+    };
+    write_config("mailto:ops@example.com")?;
+    let mut daemon = DaemonProcess::spawn(&config, dir.path().join("first.log"))?;
+    daemon.wait_for("the account to be registered", |log| {
+        log.contains("account registered and saved")
+    })?;
+    daemon.stop()?;
+
+    // After a restart, the account gets the contact of the configuration.
+    write_config("mailto:security@example.com")?;
+    let mut daemon = DaemonProcess::spawn(&config, dir.path().join("second.log"))?;
+    daemon.wait_for("the contact to be updated", |log| {
+        log.contains("updated the account's contact from the configuration")
+    })?;
+
+    // A key rollover takes effect in the next round of the running daemon, without a reload.
+    let run = account(&["key-rollover"])?;
+    assert!(run.success, "{}", run.stderr);
+    daemon.wait_for("the daemon to connect with the new key", |log| {
+        log.split_once("the saved account changed")
+            .is_some_and(|(_, after)| after.contains("account restored"))
+    })?;
+    let log = daemon.stop()?;
+    assert!(!log.contains("cannot"), "{log}");
+
+    let run = account(&["info"])?;
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        field(&run.stdout, "Contact"),
+        Some("mailto:security@example.com"),
+        "{}",
+        run.stdout
+    );
+    Ok(())
+}
+
+/// Runs `lers` like [`lers`], and again while a round of a running daemon holds the storage
+/// lock.
+fn lers_when_unlocked(args: &[&str]) -> Run {
+    let mut run = lers(args);
+    for _ in 0..50 {
+        if run.success || !run.stderr.contains("lers::storage::locked") {
+            break;
+        }
+        thread::sleep(POLL_INTERVAL);
+        run = lers(args);
+    }
+    run
 }
 
 /// A running `lers daemon`, whose standard error goes to a log file. Dropping it kills the

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,10 @@ use lers_core::{
 };
 use lers_dns::{DynDnsProvider, ProviderRegistry, ZoneLocator};
 use lers_solver::{CleanupReaper, ReaperOptions, WebrootSolver};
-use lers_storage::{AccountId, AccountStore, CertName, CertificateBundle, FsStore};
+use lers_storage::{
+    AccountId, AccountStore, CertName, CertificateBundle, FsStore, StorageError, StorageLock,
+    StoredAccount,
+};
 use time::OffsetDateTime;
 use tracing::Instrument;
 use url::Url;
@@ -38,6 +42,10 @@ const MAX_TENANT_RETRY: Duration = Duration::from_hours(1);
 /// Delay before checking a certificate again that is due right after its renewal, so that it is
 /// not renewed in a loop.
 const RECHECK_AFTER_RENEWAL: Duration = Duration::from_hours(1);
+/// How often a round tries again to take the storage lock while another process holds it.
+const STORAGE_LOCK_POLL: Duration = Duration::from_secs(1);
+/// Delay before the next round when the storage lock cannot be taken at all.
+const STORAGE_LOCK_RETRY: Duration = Duration::from_mins(1);
 
 /// A configuration and what its dns-01 certificates share.
 pub(crate) type LoadedConfig = (LersConfig, DnsSetup);
@@ -74,12 +82,15 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, CliError> {
 
 /// Daemon runtime.
 ///
-/// Each round connects the tenants' accounts, registering those not saved yet, then checks the
-/// certificates whose time has come with a [`Renewer`]. A check publishes a new version of the
-/// certificate to its `CertWatch`, polls the CA's ARI window, issues the certificate if it is
-/// missing or due, answering the challenges through the shared challenge servers, and runs its
-/// deploy hook. Then the daemon sleeps until the next check is due, at most for the check
-/// interval.
+/// Each round takes the lock of the storage directory, waiting while another process such as a
+/// `lers` command holds it, and keeps it to the end. It connects the tenants' accounts,
+/// registering those not saved yet and connecting again those whose saved account changed, as
+/// after `lers account key-rollover`. A restored account whose contact differs from its tenant's
+/// gets the tenant's contact. Then the round checks the certificates whose time has come with a
+/// [`Renewer`]. A check publishes a new version of the certificate to its `CertWatch`, polls the
+/// CA's ARI window, issues the certificate if it is missing or due, answering the challenges
+/// through the shared challenge servers, and runs its deploy hook. Then the daemon sleeps until
+/// the next check is due, at most for the check interval.
 ///
 /// SIGHUP reloads the configuration once the round is over. SIGINT and SIGTERM cancel the round,
 /// wait for the challenge cleanup and stop the daemon.
@@ -96,6 +107,9 @@ pub(crate) struct Daemon {
     cas: BTreeMap<CaEndpoint, AcmeClient<Unregistered>>,
     tenants: BTreeMap<AccountId, TenantState>,
     certificates: BTreeMap<CertName, CertificateState>,
+    /// Whether the configuration was reloaded since the last round, which then lifts the delay
+    /// that earlier failures put on the next attempts.
+    reloaded: bool,
 }
 
 /// A CA as tenants name it: its directory and the roots trusted when connecting to it.
@@ -160,6 +174,7 @@ impl Daemon {
             cas: BTreeMap::new(),
             tenants: BTreeMap::new(),
             certificates: BTreeMap::new(),
+            reloaded: false,
         })
     }
 
@@ -209,25 +224,110 @@ impl Daemon {
         self.stop(signals, &hook).await;
     }
 
-    /// Connects the tenants that are due, then checks the certificates that are due.
+    /// Takes the storage lock, lifts the failure backoff after a reload, connects the tenants
+    /// that are due and checks the certificates that are due.
     async fn round<H>(&mut self, hook: &H)
     where
         H: AsyncFn(&DaemonEvent<'_>),
     {
+        let Some(_lock) = self.lock_storage(hook).await else {
+            return;
+        };
+        if mem::take(&mut self.reloaded) {
+            self.lift_backoff(hook).await;
+        }
         self.connect_tenants(hook).await;
         self.check_certificates(hook).await;
     }
 
+    /// Takes the storage lock, waiting while another process holds it. Returns `None` if the
+    /// lock cannot be taken at all, after reporting why and waiting before the next round.
+    async fn lock_storage<H>(&self, hook: &H) -> Option<StorageLock>
+    where
+        H: AsyncFn(&DaemonEvent<'_>),
+    {
+        let mut waiting = false;
+        loop {
+            match self.renewer.store().try_lock().await {
+                Ok(lock) => return Some(lock),
+                Err(StorageError::Locked { .. }) => {
+                    if !waiting {
+                        hook(&DaemonEvent::StorageBusy).await;
+                        waiting = true;
+                    }
+                    tokio::time::sleep(STORAGE_LOCK_POLL).await;
+                }
+                Err(error) => {
+                    let retry_at = after(OffsetDateTime::now_utc(), STORAGE_LOCK_RETRY);
+                    hook(&DaemonEvent::StorageLockFailed {
+                        error: &error,
+                        retry_at,
+                    })
+                    .await;
+                    tokio::time::sleep(STORAGE_LOCK_RETRY).await;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Lifts the delay that earlier failures put on the next attempt to renew each certificate.
+    async fn lift_backoff<H>(&self, hook: &H)
+    where
+        H: AsyncFn(&DaemonEvent<'_>),
+    {
+        let renewer = &self.renewer;
+        for name in self.config.certificate_names() {
+            async {
+                match renewer.clear_backoff(name).await {
+                    Ok(true) => hook(&DaemonEvent::BackoffLifted).await,
+                    Ok(false) => {}
+                    Err(error) => hook(&DaemonEvent::BackoffNotLifted { error: &error }).await,
+                }
+            }
+            .instrument(tracing::info_span!("renew", certificate = %name))
+            .await;
+        }
+    }
+
     /// Connects the accounts of the tenants that are not connected, unless earlier failures delay
-    /// the next attempt.
+    /// the next attempt, and connects again those whose saved account changed. A restored account
+    /// whose contact differs from its tenant's gets the tenant's contact.
     async fn connect_tenants<H>(&mut self, hook: &H)
     where
         H: AsyncFn(&DaemonEvent<'_>),
     {
+        let store = self.renewer.store();
         for tenant in &self.config.tenants {
             let failures = match self.tenants.get(&tenant.name) {
                 None => 0,
-                Some(TenantState::Connected(_)) => continue,
+                Some(TenantState::Connected(client)) => {
+                    match account_changed(store, &tenant.name, client).await {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            hook(&DaemonEvent::AccountChanged {
+                                tenant: &tenant.name,
+                            })
+                            .await;
+                            // The certificates are set up again with the new client.
+                            self.certificates.retain(|name, _| {
+                                tenant
+                                    .certificates
+                                    .iter()
+                                    .all(|certificate| certificate.name != *name)
+                            });
+                            0
+                        }
+                        Err(error) => {
+                            hook(&DaemonEvent::AccountUnreadable {
+                                tenant: &tenant.name,
+                                error: &error,
+                            })
+                            .await;
+                            continue;
+                        }
+                    }
+                }
                 Some(&TenantState::Failed { failures, retry_at }) => {
                     if retry_at > OffsetDateTime::now_utc() {
                         continue;
@@ -235,20 +335,39 @@ impl Daemon {
                     failures
                 }
             };
-            let state = match connect_account(&mut self.cas, self.renewer.store(), tenant).await {
-                Ok((client, registered)) => {
-                    let event = if registered {
-                        DaemonEvent::AccountRegistered {
+            let state = match connect_account(&mut self.cas, store, tenant).await {
+                Ok((mut client, restored)) => {
+                    let event = if restored.is_some() {
+                        DaemonEvent::AccountRestored {
                             tenant: &tenant.name,
                             url: client.account_url(),
                         }
                     } else {
-                        DaemonEvent::AccountRestored {
+                        DaemonEvent::AccountRegistered {
                             tenant: &tenant.name,
                             url: client.account_url(),
                         }
                     };
                     hook(&event).await;
+                    if let Some(saved) = restored {
+                        match sync_contact(store, tenant, &mut client, saved).await {
+                            Ok(None) => {}
+                            Ok(Some(contact)) => {
+                                hook(&DaemonEvent::ContactUpdated {
+                                    tenant: &tenant.name,
+                                    contact: &contact,
+                                })
+                                .await;
+                            }
+                            Err(error) => {
+                                hook(&DaemonEvent::ContactNotUpdated {
+                                    tenant: &tenant.name,
+                                    error: &error,
+                                })
+                                .await;
+                            }
+                        }
+                    }
                     TenantState::Connected(Box::new(client))
                 }
                 Err(error) => {
@@ -347,9 +466,10 @@ impl Daemon {
         })
     }
 
-    /// Reloads the configuration file. A valid configuration replaces the old one: the tenants
-    /// connect again, and every certificate is checked at once, without the delay that earlier
-    /// failures put on its next attempt. On error, the old configuration stays in use.
+    /// Reloads the configuration file. A valid configuration replaces the old one: in the next
+    /// round, the tenants connect again, and every certificate is checked at once, without the
+    /// delay that earlier failures put on its next attempt. On error, the old configuration stays
+    /// in use.
     async fn reload<H>(&mut self, hook: &H)
     where
         H: AsyncFn(&DaemonEvent<'_>),
@@ -375,6 +495,7 @@ impl Daemon {
         self.cas.clear();
         self.tenants.clear();
         self.certificates.clear();
+        self.reloaded = true;
         let (http01, tls_alpn01) = self.servers.addresses();
         hook(&DaemonEvent::ConfigReloaded {
             tenants: self.config.tenants.len(),
@@ -383,18 +504,6 @@ impl Daemon {
             tls_alpn01,
         })
         .await;
-        let renewer = &self.renewer;
-        for name in self.config.certificate_names() {
-            async {
-                match renewer.clear_backoff(name).await {
-                    Ok(true) => hook(&DaemonEvent::BackoffLifted).await,
-                    Ok(false) => {}
-                    Err(error) => hook(&DaemonEvent::BackoffNotLifted { error: &error }).await,
-                }
-            }
-            .instrument(tracing::info_span!("renew", certificate = %name))
-            .await;
-        }
     }
 
     /// Waits for the challenge cleanup, at most for the cleanup timeout or until a second
@@ -468,12 +577,12 @@ impl CertificateState {
 
 /// Connects a tenant's account: restores the saved one, or registers and saves a new one with
 /// the tenant's contact, terms of service agreement and EAB credentials. Returns the client bound
-/// to the account and whether the account was registered.
+/// to the account and, if the account was restored, the account as saved.
 async fn connect_account(
     cas: &mut BTreeMap<CaEndpoint, AcmeClient<Unregistered>>,
     store: &FsStore,
     tenant: &TenantSettings,
-) -> Result<(AcmeClient<AccountBound>, bool), CliError> {
+) -> Result<(AcmeClient<AccountBound>, Option<StoredAccount>), CliError> {
     let directory = tenant.directory.url();
     let saved = store.load_account(&tenant.name).await?;
     if let Some(saved) = &saved
@@ -487,9 +596,9 @@ async fn connect_account(
     }
     let client = ca_client(cas, tenant).await?;
     if let Some(saved) = saved {
-        let (_, client) =
+        let (saved, client) =
             account_args::restore_account(&client, store, &tenant.name, saved).await?;
-        return Ok((client, false));
+        return Ok((client, Some(saved)));
     }
     let terms_of_service = tenant.terms_of_service.terms_of_service();
     if let Some(terms) = &client.directory().meta.terms_of_service
@@ -525,7 +634,47 @@ async fn connect_account(
         &options,
     )
     .await?;
-    Ok((client, true))
+    Ok((client, None))
+}
+
+/// Whether the saved account of a tenant differs from the account the daemon is connected to:
+/// another URL or key, or a key rollover that did not finish, as after `lers account
+/// key-rollover`. A missing saved account counts as unchanged, so the daemon keeps its account.
+async fn account_changed(
+    store: &FsStore,
+    id: &AccountId,
+    client: &AcmeClient<AccountBound>,
+) -> Result<bool, CliError> {
+    let Some(saved) = store.load_account(id).await? else {
+        return Ok(false);
+    };
+    if saved.pending_private_key_pem.is_some() || saved.account_url != *client.account_url() {
+        return Ok(true);
+    }
+    let signer = account_args::account_signer(&saved.private_key_pem)?;
+    Ok(signer.thumbprint() != client.signer().thumbprint())
+}
+
+/// Updates the contact of a restored account, at the CA and in storage, if the tenant's contact
+/// differs from the saved one. Returns the new contact, or `None` if it was up to date.
+async fn sync_contact(
+    store: &FsStore,
+    tenant: &TenantSettings,
+    client: &mut AcmeClient<AccountBound>,
+    mut saved: StoredAccount,
+) -> Result<Option<Vec<Url>>, CliError> {
+    let contact: Vec<Url> = tenant
+        .contact
+        .iter()
+        .map(|contact| contact.url().clone())
+        .collect();
+    if saved.contact == contact {
+        return Ok(None);
+    }
+    client.update_contact(&contact).await?;
+    saved.contact.clone_from(&contact);
+    store.save_account(&tenant.name, &saved).await?;
+    Ok(Some(contact))
 }
 
 /// Returns the client of the tenant's CA, connecting to the CA unless another tenant did.
@@ -668,6 +817,34 @@ mod tests {
         }
     }
 
+    /// Saves an account of another CA for the tenant `corp`, so that connecting it fails without
+    /// the network.
+    async fn save_foreign_account(storage: &Path) -> TestResult {
+        let key = PrivateKeyMaterial::generate(KeyAlgorithm::ACCOUNT_DEFAULT)?;
+        let account = StoredAccount {
+            directory: "https://acme-staging-v02.api.letsencrypt.org/directory".parse()?,
+            account_url: "https://acme-staging-v02.api.letsencrypt.org/acme/acct/1".parse()?,
+            contact: Vec::new(),
+            private_key_pem: key.to_pkcs8_pem(),
+            pending_private_key_pem: None,
+            created_at: OffsetDateTime::now_utc(),
+        };
+        FsStore::new(storage)
+            .save_account(&AccountId::try_new("corp")?, &account)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether `event` reports that the tenant `corp` failed because its saved account belongs
+    /// to another CA.
+    fn is_foreign_account_failure(event: &str) -> bool {
+        event.starts_with(
+            "tenant corp failed: account `corp` belongs to \
+             https://acme-staging-v02.api.letsencrypt.org/directory, but its tenant names \
+             https://localhost:14000/dir",
+        )
+    }
+
     /// The time at which the tenant `corp` is connected again.
     fn tenant_retry_at(daemon: &Daemon) -> Result<OffsetDateTime, Box<dyn Error>> {
         match daemon.tenants.get(&AccountId::try_new("corp")?) {
@@ -679,20 +856,7 @@ mod tests {
     #[tokio::test]
     async fn tenants_that_cannot_connect_are_tried_again_later() -> TestResult {
         let dir = TempDir::new()?;
-        // The saved account belongs to another CA, so connecting fails without the network.
-        let store = FsStore::new(dir.path());
-        let key = PrivateKeyMaterial::generate(KeyAlgorithm::ACCOUNT_DEFAULT)?;
-        let account = StoredAccount {
-            directory: "https://acme-staging-v02.api.letsencrypt.org/directory".parse()?,
-            account_url: "https://acme-staging-v02.api.letsencrypt.org/acme/acct/1".parse()?,
-            contact: Vec::new(),
-            private_key_pem: key.to_pkcs8_pem(),
-            pending_private_key_pem: None,
-            created_at: OffsetDateTime::now_utc(),
-        };
-        store
-            .save_account(&AccountId::try_new("corp")?, &account)
-            .await?;
+        save_foreign_account(dir.path()).await?;
         let mut daemon = start(dir.path(), &config_text(dir.path(), "pebble", true)).await?;
         let events = Mutex::new(Vec::new());
         let hook = async |event: &DaemonEvent<'_>| {
@@ -731,19 +895,42 @@ mod tests {
         let events = events.into_inner().expect("event lock");
         assert_eq!(events.len(), 2, "{events:?}");
         assert!(
-            events.iter().all(|event| event.starts_with(
-                "tenant corp failed: account `corp` belongs to \
-                 https://acme-staging-v02.api.letsencrypt.org/directory, but its tenant names \
-                 https://localhost:14000/dir"
-            )),
+            events.iter().all(|event| is_foreign_account_failure(event)),
             "{events:?}"
         );
         Ok(())
     }
 
     #[tokio::test]
+    async fn rounds_wait_while_another_process_holds_the_storage_lock() -> TestResult {
+        let dir = TempDir::new()?;
+        save_foreign_account(dir.path()).await?;
+        let mut daemon = start(dir.path(), &config_text(dir.path(), "pebble", false)).await?;
+        let events = Mutex::new(Vec::new());
+        let hook = async |event: &DaemonEvent<'_>| {
+            events.lock().expect("event lock").push(summary(event));
+        };
+
+        let lock = FsStore::new(dir.path()).try_lock().await?;
+        let release = async {
+            while events.lock().expect("event lock").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(lock);
+        };
+        tokio::join!(daemon.round(&hook), release);
+
+        let events = events.into_inner().expect("event lock");
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0], "StorageBusy");
+        assert!(is_foreign_account_failure(&events[1]), "{events:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn reload_swaps_valid_configs_and_keeps_the_old_one_on_error() -> TestResult {
         let dir = TempDir::new()?;
+        save_foreign_account(dir.path()).await?;
         let text = config_text(dir.path(), "pebble", true);
         let mut daemon = start(dir.path(), &text).await?;
         let events = Mutex::new(Vec::new());
@@ -780,6 +967,8 @@ mod tests {
         fs::write(&path, &text)?;
         daemon.reload(&hook).await;
         assert!(daemon.tenants.is_empty(), "the tenants connect again");
+        // The next round lifts the failure backoff, while it holds the storage lock.
+        daemon.round(&hook).await;
         let state = daemon
             .renewer
             .store()
@@ -794,16 +983,14 @@ mod tests {
         assert_eq!(daemon.config.certificate_names().count(), 0);
 
         let events = events.into_inner().expect("event lock");
-        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(events.len(), 5, "{events:?}");
         assert!(events[0].starts_with("reload failed: line 2"), "{events:?}");
         assert_eq!(
-            events[1..],
-            [
-                "reloaded 1 tenants, 1 certificates",
-                "backoff lifted",
-                "reloaded 1 tenants, 0 certificates",
-            ]
+            events[1..3],
+            ["reloaded 1 tenants, 1 certificates", "backoff lifted"]
         );
+        assert!(is_foreign_account_failure(&events[3]), "{events:?}");
+        assert_eq!(events[4], "reloaded 1 tenants, 0 certificates");
         Ok(())
     }
 

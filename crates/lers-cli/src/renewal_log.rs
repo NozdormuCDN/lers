@@ -66,6 +66,15 @@ pub(crate) fn log_renewal_event(event: &RenewalEvent<'_>) {
             "failed to save the renewal state; ARI polling and failure backoff restart with the \
              next run"
         ),
+        RenewalEvent::RenewBeforeIgnored {
+            renew_before,
+            lifetime,
+        } => tracing::warn!(
+            %renew_before,
+            %lifetime,
+            "the renewal lead time (`--days` or `renew_before_days`) is not shorter than the \
+             certificate's lifetime, so the remaining-validity percentage applies instead"
+        ),
         RenewalEvent::RenewalInfoFetched {
             renewal_info,
             next_fetch,

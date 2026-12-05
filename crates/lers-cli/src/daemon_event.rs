@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use lers_core::{RenewError, RenewalEvent, RenewalReason};
-use lers_storage::AccountId;
+use lers_storage::{AccountId, StorageError};
 use time::OffsetDateTime;
 use url::Url;
 
@@ -26,6 +26,29 @@ pub(crate) enum DaemonEvent<'event> {
         /// Address of the standalone TLS-ALPN-01 listener, if one runs.
         tls_alpn01: Option<SocketAddr>,
     },
+    /// Another process, such as a `lers` command, holds the storage lock; the round waits for
+    /// it.
+    StorageBusy,
+    /// The storage lock cannot be taken, so the round is skipped.
+    StorageLockFailed {
+        /// Cause of the failure.
+        error: &'event StorageError,
+        /// When the next round starts at the earliest.
+        retry_at: OffsetDateTime,
+    },
+    /// A tenant's saved account changed, as after `lers account key-rollover`, so the tenant
+    /// connects again.
+    AccountChanged {
+        /// Tenant name.
+        tenant: &'event AccountId,
+    },
+    /// A tenant's saved account cannot be read; the daemon keeps the account it is connected to.
+    AccountUnreadable {
+        /// Tenant name.
+        tenant: &'event AccountId,
+        /// Cause of the failure.
+        error: &'event CliError,
+    },
     /// A tenant's saved account was restored.
     AccountRestored {
         /// Tenant name.
@@ -39,6 +62,21 @@ pub(crate) enum DaemonEvent<'event> {
         tenant: &'event AccountId,
         /// Account URL.
         url: &'event Url,
+    },
+    /// A restored account got its tenant's contact, at the CA and in storage.
+    ContactUpdated {
+        /// Tenant name.
+        tenant: &'event AccountId,
+        /// The new contact.
+        contact: &'event [Url],
+    },
+    /// The contact of a restored account could not be updated. The next attempt comes when the
+    /// account connects again, as after a reload.
+    ContactNotUpdated {
+        /// Tenant name.
+        tenant: &'event AccountId,
+        /// Cause of the failure.
+        error: &'event CliError,
     },
     /// A tenant's account could not be restored or registered; its certificates wait.
     TenantFailed {

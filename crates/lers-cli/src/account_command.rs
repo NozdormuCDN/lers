@@ -26,12 +26,15 @@ pub(crate) enum AccountCommand {
     /// Query the account status from the CA
     Info(InfoArgs),
     /// Replace the account's contact emails (RFC 8555 §7.3.2)
+    ///
+    /// For an account of `lers daemon`, change the tenant's `contact` in the configuration
+    /// instead: when the daemon connects the account, it gives the account that contact.
     Update(UpdateArgs),
     /// Replace the account key with a new one (RFC 8555 §7.3.5)
     ///
     /// The new key is saved before the CA is asked to switch, so it survives a lost answer: the
     /// next command that uses the account keeps whichever key the CA accepts. A running `lers
-    /// daemon` signs with the old key until it reloads its configuration (SIGHUP).
+    /// daemon` switches to the new key in its next round.
     KeyRollover(KeyRolloverArgs),
     /// Deactivate the account permanently
     ///
@@ -148,7 +151,7 @@ impl AccountCommand {
 
 impl RegisterArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
-        let store = self.storage.store();
+        let (store, _lock) = self.storage.lock().await?;
         let id = &self.account.account;
         if store.load_account(id).await?.is_some() {
             return Err(CliError::AccountExists {
@@ -209,7 +212,7 @@ impl RegisterArgs {
 
 impl InfoArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
-        let store = self.storage.store();
+        let (store, _lock) = self.storage.lock().await?;
         let stored = self.account.load(&store).await?;
         let (stored, client) =
             account_args::connect_stored(&store, &self.account.account, stored, &self.trust)
@@ -238,7 +241,7 @@ impl InfoArgs {
 
 impl UpdateArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
-        let store = self.storage.store();
+        let (store, _lock) = self.storage.lock().await?;
         let id = &self.account.account;
         let stored = self.account.load(&store).await?;
         let (mut stored, mut client) =
@@ -259,7 +262,7 @@ impl UpdateArgs {
 
 impl KeyRolloverArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
-        let store = self.storage.store();
+        let (store, _lock) = self.storage.lock().await?;
         let id = &self.account.account;
         let stored = self.account.load(&store).await?;
         let ca = AcmeClient::connect(
@@ -314,7 +317,7 @@ impl DeactivateArgs {
                 action: "deactivating the account",
             });
         }
-        let store = self.storage.store();
+        let (store, _lock) = self.storage.lock().await?;
         let client = self.account.connect(&store, &self.trust).await?;
         let account = client.deactivate_account().await?;
         writeln!(

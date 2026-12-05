@@ -23,9 +23,12 @@ account's contact emails, and `account key-rollover` replaces its key: the new k
 the CA is asked to switch, and the next command that uses the account keeps whichever key the CA
 accepts, so a lost answer cannot lock the account out. `lers daemon` runs the `Renewer`
 for every certificate in its configuration file: it restores or registers each tenant's account,
-shares one connection to each CA between the tenants that use it, issues missing certificates,
-renews due ones through shared challenge servers, publishes them to `CertWatch` and runs their
-deploy hooks.
+gives a restored account the contact in the configuration, switches to the new key after `account
+key-rollover`, shares one connection to each CA between the tenants that use it, issues missing
+certificates, renews due ones through shared challenge servers, publishes them to `CertWatch` and
+runs their deploy hooks. The commands that change the storage directory and each round of the
+daemon hold a lock on it, so a command fails instead of changing the directory during a round,
+and can simply be run again.
 
 ## Workspace
 
@@ -36,7 +39,7 @@ deploy hooks.
 | `lers-crypto` | aws-lc-rs keys, JWS signing, EAB, CSR builder, TLS-ALPN-01 certificates; ML-DSA certificate keys with the `ml-dsa` feature |
 | `lers-dns` | `DnsProvider` trait, provider registry, zone discovery and a check that asks a zone's authoritative name servers for a TXT record; the `memory` and `exec` providers, and providers for Cloudflare, Alibaba Cloud DNS, DNSPod and Amazon Route 53 |
 | `lers-solver` | Challenge solvers with RAII leases and a cleanup reaper, so cleanup survives cancellation; a DNS-01 solver that waits until the authoritative name servers serve each record; standalone HTTP-01 and TLS-ALPN-01 servers and a webroot solver |
-| `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore`; certificate properties, optional alternate chains and PEM credential lists with the `mtc` feature |
+| `lers-storage` | `AccountStore` / `CertStore` / `RenewalStateStore` traits, `MemoryStore` and the atomic `FsStore` with its directory lock; certificate properties, optional alternate chains and PEM credential lists with the `mtc` feature |
 | `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload; Merkle Tree Certificate downloads, including the landmark-relative certificate, with the `mtc` feature |
 | `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands; Merkle Tree Certificates with the `mtc` feature |
 
