@@ -8,7 +8,8 @@
 //! - [`ProviderRegistry`]: builds instances by name from a [`ProviderConfig`], a tree of settings
 //!   read from TOML, JSON or another format, whose strings are zeroized on drop. Cargo features
 //!   control which built-in providers are compiled in.
-//! - [`ZoneLocator`]: hickory-based authoritative zone discovery and CNAME following.
+//! - [`ZoneLocator`]: hickory-based CNAME following and zone discovery; it also asks the
+//!   authoritative name servers of a zone whether they serve a TXT record yet.
 //!
 //! This crate never reads process environment variables: every instance receives its credentials
 //! through an explicit `Config` struct.
@@ -59,6 +60,7 @@ mod route53_dns_provider;
 mod sigv4_signer;
 #[cfg(feature = "provider-dnspod")]
 mod tc3_signer;
+mod txt_record_status;
 mod zone_locator;
 
 #[cfg(feature = "provider-alidns")]
@@ -81,4 +83,5 @@ pub use provider_config::ProviderConfig;
 pub use provider_registry::{ConfigurableProvider, ProviderInfo, ProviderRegistry};
 #[cfg(feature = "provider-route53")]
 pub use route53_dns_provider::{Route53DnsConfig, Route53DnsProvider};
+pub use txt_record_status::TxtRecordStatus;
 pub use zone_locator::ZoneLocator;
