@@ -19,6 +19,12 @@ pub enum HttpError {
         /// Limit in bytes.
         limit: usize,
     },
+    /// The proxy cannot be used; see [`Proxy`](crate::Proxy).
+    #[error("invalid proxy: {reason}")]
+    InvalidProxy {
+        /// What is wrong with the proxy.
+        reason: &'static str,
+    },
     /// The TLS configuration or the trust anchors are invalid.
     #[error(transparent)]
     Tls(#[from] rustls::Error),

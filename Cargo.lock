@@ -1141,8 +1141,10 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "secrecy",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -4,7 +4,10 @@ use std::error::Error;
 use std::io;
 
 use http::{Method, Request, StatusCode};
-use lers_http::{HttpError, HttpTransport, ReqwestTransport, TransportOptions, TrustAnchors};
+use lers_http::{
+    HttpError, HttpTransport, Proxy, ReqwestTransport, TransportOptions, TrustAnchors,
+};
+use secrecy::SecretString;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -109,6 +112,116 @@ async fn a_refused_connection_is_a_transport_error() -> TestResult {
     let result = transport.send(Request::get(&url).body(Vec::new())?).await;
 
     assert!(matches!(result, Err(HttpError::Transport(_))), "{result:?}");
+    Ok(())
+}
+
+/// A proxy at `url` that authenticates as `lers` with the password `s3cret`.
+fn proxy_with_credentials(url: &str) -> Result<Proxy, Box<dyn Error>> {
+    Ok(Proxy::new(url.parse()?)?.with_basic_auth("lers", SecretString::from("s3cret"))?)
+}
+
+/// `Proxy-Authorization` header of the user `lers` with the password `s3cret`, in lowercase.
+const PROXY_AUTHORIZATION: &str = "\r\nproxy-authorization: basic bgvyczpzm2nyzxq=\r\n";
+
+#[tokio::test]
+async fn forwards_http_requests_through_the_proxy_with_its_credentials() -> TestResult {
+    let (proxy_url, proxy) = serve_once(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
+    )
+    .await?;
+    let transport = ReqwestTransport::new(&TransportOptions {
+        proxy: Some(proxy_with_credentials(&proxy_url)?),
+        ..TransportOptions::default()
+    })?;
+
+    let request = Request::get("http://acme.example/directory").body(Vec::new())?;
+    let response = transport.send(request).await?;
+
+    assert_eq!(response.body(), b"hello");
+    let head = proxy.await??.to_ascii_lowercase();
+    assert!(
+        head.starts_with("get http://acme.example/directory http/1.1\r\n"),
+        "{head}"
+    );
+    assert!(head.contains(PROXY_AUTHORIZATION), "{head}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn tunnels_https_requests_through_the_proxy() -> TestResult {
+    let (proxy_url, proxy) = serve_once(
+        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    )
+    .await?;
+    let transport = ReqwestTransport::new(&TransportOptions {
+        proxy: Some(proxy_with_credentials(&proxy_url)?),
+        ..TransportOptions::default()
+    })?;
+
+    let request = Request::get("https://acme.example/directory").body(Vec::new())?;
+    let result = transport.send(request).await;
+
+    assert!(matches!(result, Err(HttpError::Transport(_))), "{result:?}");
+    let head = proxy.await??.to_ascii_lowercase();
+    assert!(
+        head.starts_with("connect acme.example:443 http/1.1\r\n"),
+        "{head}"
+    );
+    assert!(head.contains(PROXY_AUTHORIZATION), "{head}");
+    Ok(())
+}
+
+#[test]
+fn unusable_proxy_settings_are_rejected() -> TestResult {
+    for url in [
+        "socks5://proxy.example:1080",
+        "http://lers:s3cret@proxy.example:3128",
+        "http://proxy.example:3128/path",
+        "http://proxy.example:3128/?query",
+        "http://proxy.example:3128/#fragment",
+    ] {
+        let result = Proxy::new(url.parse()?);
+        assert!(
+            matches!(result, Err(HttpError::InvalidProxy { .. })),
+            "{url}: {result:?}"
+        );
+    }
+    let proxy = Proxy::new("https://proxy.example:8443".parse()?)?;
+    assert_eq!(proxy.url().as_str(), "https://proxy.example:8443/");
+    assert_eq!(proxy.username(), None);
+
+    for (username, password) in [
+        ("le:rs", "s3cret"),
+        ("le\nrs", "s3cret"),
+        ("lers", "s3cret\n"),
+    ] {
+        let result = proxy
+            .clone()
+            .with_basic_auth(username, SecretString::from(password));
+        assert!(
+            matches!(result, Err(HttpError::InvalidProxy { .. })),
+            "{username:?}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn debug_output_never_shows_the_proxy_password() -> TestResult {
+    let proxy = proxy_with_credentials("http://proxy.example:3128")?;
+    let options = TransportOptions {
+        proxy: Some(proxy.clone()),
+        ..TransportOptions::default()
+    };
+    let transport = ReqwestTransport::new(&options)?;
+
+    let proxy = format!("{proxy:?}");
+    assert!(proxy.contains("http://proxy.example:3128/"), "{proxy}");
+    assert!(proxy.contains("lers"), "{proxy}");
+    for output in [proxy, format!("{options:?}"), format!("{transport:?}")] {
+        assert!(!output.contains("s3cret"), "{output}");
+        assert!(!output.contains("bGVyczpzM2NyZXQ="), "{output}");
+    }
     Ok(())
 }
 
