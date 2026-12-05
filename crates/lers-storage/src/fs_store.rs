@@ -3,6 +3,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[cfg(feature = "mtc")]
+use lers_proto::PemCredentialList;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -18,6 +20,8 @@ use crate::renewal_state::RenewalState;
 use crate::renewal_state_store::RenewalStateStore;
 use crate::storage_error::StorageError;
 use crate::stored_account::StoredAccount;
+#[cfg(feature = "mtc")]
+use crate::stored_alternate::StoredAlternate;
 use crate::versioned_dir::{self, StagedFile, VersionedDir, Visibility};
 
 const ACCOUNTS: &str = "accounts";
@@ -28,6 +32,10 @@ const PENDING_ACCOUNT_KEY_FILE: &str = "pending-account.key";
 const CHAIN_FILE: &str = "fullchain.pem";
 const PRIVATE_KEY_FILE: &str = "privkey.pem";
 const RENEWAL_STATE_FILE: &str = "renewal.json";
+#[cfg(feature = "mtc")]
+const CREDENTIALS_FILE: &str = "credentials.pem";
+#[cfg(feature = "mtc")]
+const ALTERNATES_FILE: &str = "alternates.json";
 
 /// File system store.
 ///
@@ -40,9 +48,18 @@ const RENEWAL_STATE_FILE: &str = "renewal.json";
 /// └── certificates/<cert>/                                 dir 0o755
 ///     ├── current -> versions/<version>/
 ///     │              ├── fullchain.pem                         0o644
-///     │              └── privkey.pem                           0o600
+///     │              ├── privkey.pem                           0o600
+///     │              ├── credentials.pem                       0o644, with the `mtc` feature
+///     │              └── alternates.json                       0o644, with the `mtc` feature
 ///     └── renewal.json                                         0o600
 /// ```
+///
+/// With the `mtc` feature, a certificate that came with certificate properties or optional
+/// alternate chains, as Merkle Tree Certificates do, also has `credentials.pem`, a PEM credential
+/// list (draft-ietf-tls-trust-anchor-ids-08 §7.5) of the chain with its properties followed by
+/// each downloaded optional alternate chain with its own, and, if the CA linked optional
+/// alternate chains, `alternates.json`, which lists their URLs and which of them are downloaded.
+/// Builds without the feature ignore both files.
 ///
 /// Every save of an account or certificate writes a new versioned directory. Each file is first
 /// written to a temporary file in the same directory (with its permissions set at `open(2)`
@@ -93,6 +110,17 @@ impl FsStore {
         self.certificate_path(name).join(PRIVATE_KEY_FILE)
     }
 
+    /// Returns the PEM credential list of the current version
+    /// (`certificates/<name>/current/credentials.pem`): every certification path of the
+    /// certificate with its certificate properties, the chain first. The file exists only if the
+    /// certificate came with certificate properties or optional alternate chains; see
+    /// [`CertificateBundle::credential_list`].
+    #[cfg(feature = "mtc")]
+    #[must_use]
+    pub fn credentials_path(&self, name: &CertName) -> PathBuf {
+        self.certificate_path(name).join(CREDENTIALS_FILE)
+    }
+
     /// Returns the current version directory of an account (`accounts/<id>/current`).
     #[must_use]
     pub fn account_path(&self, id: &AccountId) -> PathBuf {
@@ -126,6 +154,21 @@ struct AccountRecord {
     created_at: OffsetDateTime,
 }
 
+/// Contents of `alternates.json`: the optional alternate chains of a certificate, in the order
+/// the CA linked them. The downloaded ones follow the chain in `credentials.pem`, in this order.
+#[cfg(feature = "mtc")]
+#[derive(Serialize, Deserialize)]
+struct AlternatesRecord {
+    optional_alternates: Vec<AlternateRecord>,
+}
+
+#[cfg(feature = "mtc")]
+#[derive(Serialize, Deserialize)]
+struct AlternateRecord {
+    url: Url,
+    downloaded: bool,
+}
+
 impl AccountStore for FsStore {
     async fn load_account(&self, id: &AccountId) -> Result<Option<StoredAccount>, StorageError> {
         let directory = self.account_dir(id);
@@ -142,16 +185,9 @@ impl AccountStore for FsStore {
                 reason: error.to_string(),
             })?;
             let private_key_pem = versioned_dir::read_secret(&version.join(ACCOUNT_KEY_FILE))?;
-            let pending_private_key_pem =
-                match versioned_dir::read_secret(&version.join(PENDING_ACCOUNT_KEY_FILE)) {
-                    Ok(key) => Some(key),
-                    Err(StorageError::Io { source, .. })
-                        if source.kind() == ErrorKind::NotFound =>
-                    {
-                        None
-                    }
-                    Err(error) => return Err(error),
-                };
+            let pending_private_key_pem = optional(versioned_dir::read_secret(
+                &version.join(PENDING_ACCOUNT_KEY_FILE),
+            ))?;
             Ok(Some(StoredAccount {
                 directory: record.directory,
                 account_url: record.account_url,
@@ -221,7 +257,10 @@ impl CertStore for FsStore {
             };
             let chain_pem = versioned_dir::read_string(&version.join(CHAIN_FILE))?;
             let private_key_pem = versioned_dir::read_secret(&version.join(PRIVATE_KEY_FILE))?;
-            CertificateBundle::try_new(name, chain_pem, private_key_pem).map(Some)
+            let bundle = CertificateBundle::try_new(name, chain_pem, private_key_pem)?;
+            #[cfg(feature = "mtc")]
+            let bundle = load_alternates(&version, bundle)?;
+            Ok(Some(bundle))
         })
         .await
     }
@@ -229,26 +268,29 @@ impl CertStore for FsStore {
     async fn save_certificate(&self, bundle: &CertificateBundle) -> Result<(), StorageError> {
         let chain_pem = bundle.chain_pem().to_owned();
         let private_key_pem = bundle.private_key_pem().clone();
+        #[cfg(feature = "mtc")]
+        let alternate_files = AlternateFiles::new(bundle)?;
         let modified = SystemTime::from(bundle.metadata().not_before);
         let root = self.root.clone();
         let directory = self.certificate_dir(bundle.name());
         blocking(move || {
             versioned_dir::create_dir_all(&root, Visibility::Shared)?;
-            directory.publish(
-                &[
-                    StagedFile {
-                        name: PRIVATE_KEY_FILE,
-                        contents: private_key_pem.expose_secret().as_bytes(),
-                        visibility: Visibility::Private,
-                    },
-                    StagedFile {
-                        name: CHAIN_FILE,
-                        contents: chain_pem.as_bytes(),
-                        visibility: Visibility::Shared,
-                    },
-                ],
-                modified,
-            )
+            let files = [
+                StagedFile {
+                    name: PRIVATE_KEY_FILE,
+                    contents: private_key_pem.expose_secret().as_bytes(),
+                    visibility: Visibility::Private,
+                },
+                StagedFile {
+                    name: CHAIN_FILE,
+                    contents: chain_pem.as_bytes(),
+                    visibility: Visibility::Shared,
+                },
+            ];
+            #[cfg(feature = "mtc")]
+            let files: Vec<StagedFile<'_>> =
+                files.into_iter().chain(alternate_files.staged()).collect();
+            directory.publish(&files, modified)
         })
         .await
     }
@@ -287,12 +329,8 @@ impl RenewalStateStore for FsStore {
     ) -> Result<Option<RenewalState>, StorageError> {
         let path = self.certificate_base(name).join(RENEWAL_STATE_FILE);
         blocking(move || {
-            let bytes = match versioned_dir::read_bytes(&path) {
-                Ok(bytes) => bytes,
-                Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
+            let Some(bytes) = optional(versioned_dir::read_bytes(&path))? else {
+                return Ok(None);
             };
             serde_json::from_slice(&bytes)
                 .map(Some)
@@ -324,6 +362,134 @@ impl RenewalStateStore for FsStore {
             )
         })
         .await
+    }
+}
+
+/// Contents of `credentials.pem` and `alternates.json` for a certificate, `None` for a file that
+/// the certificate does not need.
+#[cfg(feature = "mtc")]
+struct AlternateFiles {
+    credentials: Option<Vec<u8>>,
+    alternates: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "mtc")]
+impl AlternateFiles {
+    fn new(bundle: &CertificateBundle) -> Result<Self, StorageError> {
+        let credentials = bundle
+            .credential_list()?
+            .map(|list| list.to_pem().into_bytes());
+        let alternates = bundle.optional_alternates();
+        if alternates.is_empty() {
+            return Ok(Self {
+                credentials,
+                alternates: None,
+            });
+        }
+        let record = AlternatesRecord {
+            optional_alternates: alternates
+                .iter()
+                .map(|alternate| AlternateRecord {
+                    url: alternate.url().clone(),
+                    downloaded: alternate.path().is_some(),
+                })
+                .collect(),
+        };
+        Ok(Self {
+            credentials,
+            alternates: Some(serde_json::to_vec_pretty(&record).map_err(StorageError::Encode)?),
+        })
+    }
+
+    /// Returns the files to write.
+    fn staged(&self) -> impl Iterator<Item = StagedFile<'_>> {
+        [
+            (CREDENTIALS_FILE, &self.credentials),
+            (ALTERNATES_FILE, &self.alternates),
+        ]
+        .into_iter()
+        .filter_map(|(name, contents)| {
+            Some(StagedFile {
+                name,
+                contents: contents.as_deref()?,
+                visibility: Visibility::Shared,
+            })
+        })
+    }
+}
+
+/// Reads `credentials.pem` and `alternates.json` of a certificate version into `bundle`, checking
+/// that they agree with each other and with `fullchain.pem`.
+#[cfg(feature = "mtc")]
+fn load_alternates(
+    version: &Path,
+    bundle: CertificateBundle,
+) -> Result<CertificateBundle, StorageError> {
+    let credentials_path = version.join(CREDENTIALS_FILE);
+    let alternates_path = version.join(ALTERNATES_FILE);
+    let corrupted = |path: &Path, reason: &str| StorageError::Corrupted {
+        path: path.to_owned(),
+        reason: reason.to_owned(),
+    };
+    let alternates = match optional(versioned_dir::read_bytes(&alternates_path))? {
+        Some(bytes) => {
+            serde_json::from_slice::<AlternatesRecord>(&bytes)
+                .map_err(|error| corrupted(&alternates_path, &error.to_string()))?
+                .optional_alternates
+        }
+        None => Vec::new(),
+    };
+    let Some(credentials) = optional(versioned_dir::read_string(&credentials_path))? else {
+        if alternates.is_empty() {
+            return Ok(bundle);
+        }
+        return Err(corrupted(
+            &alternates_path,
+            "the certificate has optional alternate chains, but no credentials.pem",
+        ));
+    };
+    let list = PemCredentialList::from_pem(&credentials)
+        .map_err(|error| corrupted(&credentials_path, &error.to_string()))?;
+    let mut paths = list.paths().iter();
+    let Some(main) = paths.next() else {
+        return Err(corrupted(&credentials_path, "the file holds no path"));
+    };
+    if main.certificates() != bundle.certificates()? {
+        return Err(corrupted(
+            &credentials_path,
+            "the first path is not the chain in fullchain.pem",
+        ));
+    }
+    let mut restored = Vec::with_capacity(alternates.len());
+    for alternate in alternates {
+        let path = if alternate.downloaded {
+            let path = paths.next().ok_or_else(|| {
+                corrupted(
+                    &credentials_path,
+                    "the file lacks a downloaded optional alternate chain",
+                )
+            })?;
+            Some(path.clone())
+        } else {
+            None
+        };
+        restored.push(StoredAlternate::new(alternate.url, path));
+    }
+    if paths.next().is_some() {
+        return Err(corrupted(
+            &credentials_path,
+            "the file holds more paths than there are downloaded optional alternate chains",
+        ));
+    }
+    Ok(bundle.restore_mtc(Some(main.properties().clone()), restored))
+}
+
+/// Turns a missing file into `None`.
+fn optional<T>(read: Result<T, StorageError>) -> Result<Option<T>, StorageError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

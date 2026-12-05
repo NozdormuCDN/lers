@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs): certificate bundles keep the
+# certificate properties and optional alternate chains, such as the landmark-relative
+# certificate, and `FsStore` writes all paths of a certificate to a PEM credential list.
+mtc = ["lers-proto/mtc"]
+
 [dependencies]
 lers-proto.workspace = true
 rustls-pki-types.workspace = true
