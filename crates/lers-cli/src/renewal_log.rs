@@ -99,6 +99,40 @@ pub(crate) fn log_renewal_event(event: &RenewalEvent<'_>) {
             error = &***error as &dyn Error,
             "deploy hook failed; the new certificate is saved, but not deployed"
         ),
+        #[cfg(feature = "mtc")]
+        RenewalEvent::AlternateDownloaded { url, path } => tracing::info!(
+            %url,
+            trust_anchor_id = %report::join(path.properties().trust_anchor_id()),
+            "optional alternate chain downloaded and saved"
+        ),
+        #[cfg(feature = "mtc")]
+        RenewalEvent::AlternatePending { url, next_attempt } => tracing::info!(
+            %url,
+            next_attempt = %report::rfc3339(*next_attempt),
+            "the CA does not have the optional alternate chain ready yet"
+        ),
+        #[cfg(feature = "mtc")]
+        RenewalEvent::AlternateFailed {
+            url,
+            error,
+            next_attempt,
+        } => tracing::warn!(
+            %url,
+            error = *error as &dyn Error,
+            next_attempt = %report::rfc3339(*next_attempt),
+            "failed to download the optional alternate chain"
+        ),
+        #[cfg(feature = "mtc")]
+        RenewalEvent::AlternateNotSaved {
+            url,
+            error,
+            next_attempt,
+        } => tracing::warn!(
+            %url,
+            error = *error as &dyn Error,
+            next_attempt = %report::rfc3339(*next_attempt),
+            "failed to save the downloaded optional alternate chain"
+        ),
         _ => tracing::debug!(?event, "renewal event"),
     }
 }

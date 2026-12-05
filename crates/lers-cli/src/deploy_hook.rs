@@ -1,4 +1,4 @@
-//! Deploy hooks: programs the daemon runs after it renewed a certificate.
+//! Deploy hooks: programs the daemon runs after it saved a new version of a certificate.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -8,7 +8,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use lers_proto::SubjectId;
-use lers_storage::{AccountId, CertMetadata, CertName, FsStore};
+use lers_storage::{AccountId, CertificateBundle, FsStore};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use thiserror::Error;
@@ -24,17 +24,22 @@ const DEFAULT_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(60).unwrap();
 const MAX_STDERR_CHARS: usize = 1024;
 
 /// `[[deploy_hook]]`: a program that runs after a certificate was renewed and saved, for example
-/// to reload the web server that uses it.
+/// to reload the web server that uses it. With the `mtc` feature, it also runs after an optional
+/// alternate chain of the certificate, such as the landmark-relative form of a Merkle Tree
+/// Certificate, was downloaded and saved with it as a new version.
 ///
 /// It runs as `<command> <args...>`, with standard input and output closed, in an empty
 /// environment that holds only `PATH`, the variables declared in `env` and these, which describe
-/// the new certificate:
+/// the new version of the certificate:
 ///
 /// - `LERS_TENANT`, `LERS_CERT_NAME`: the tenant and the certificate name;
 /// - `LERS_CERT_DIR`, `LERS_FULLCHAIN_PATH`, `LERS_PRIVKEY_PATH`: the current version directory
 ///   and its chain and private key files;
 /// - `LERS_SUBJECTS`: the subjects, separated by spaces;
-/// - `LERS_SERIAL`, `LERS_NOT_AFTER`: the serial number in hex and the expiry time (RFC 3339).
+/// - `LERS_SERIAL`, `LERS_NOT_AFTER`: the serial number in hex and the expiry time (RFC 3339);
+/// - `LERS_CREDENTIALS_PATH`: with the `mtc` feature, the PEM credential list of the current
+///   version (draft-ietf-tls-trust-anchor-ids-08 §7.5), which holds every certification path of
+///   the certificate with its certificate properties; set only if the certificate has one.
 ///
 /// A hook that runs longer than its timeout is killed.
 #[derive(Debug, Deserialize)]
@@ -64,12 +69,10 @@ pub(crate) struct DeployHook {
 pub(crate) struct Deployment<'a> {
     /// Tenant of the certificate.
     pub(crate) tenant: &'a AccountId,
-    /// Certificate name.
-    pub(crate) name: &'a CertName,
     /// Store the certificate was saved to.
     pub(crate) store: &'a FsStore,
-    /// Metadata of the new certificate.
-    pub(crate) metadata: &'a CertMetadata,
+    /// The new version of the certificate.
+    pub(crate) bundle: &'a CertificateBundle,
 }
 
 /// A deploy hook failed.
@@ -107,14 +110,15 @@ pub(crate) enum DeployHookError {
 }
 
 impl DeployHook {
-    /// Runs the hook for a new certificate.
+    /// Runs the hook for a new version of a certificate.
     pub(crate) async fn run(&self, deployment: &Deployment<'_>) -> Result<(), DeployHookError> {
         let Deployment {
             tenant,
-            name,
             store,
-            metadata,
+            bundle,
         } = deployment;
+        let name = bundle.name();
+        let metadata = bundle.metadata();
         let subjects = metadata
             .subjects
             .iter()
@@ -134,7 +138,13 @@ impl DeployHook {
             .env("LERS_PRIVKEY_PATH", store.private_key_path(name))
             .env("LERS_SUBJECTS", subjects)
             .env("LERS_SERIAL", &metadata.serial_hex)
-            .env("LERS_NOT_AFTER", report::rfc3339(metadata.not_after))
+            .env("LERS_NOT_AFTER", report::rfc3339(metadata.not_after));
+        // `FsStore` writes the file exactly when the certificate has a credential list.
+        #[cfg(feature = "mtc")]
+        if matches!(bundle.credential_list(), Ok(Some(_))) {
+            command.env("LERS_CREDENTIALS_PATH", store.credentials_path(name));
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -186,6 +196,9 @@ mod tests {
     use std::error::Error;
     use std::fs;
 
+    #[cfg(feature = "mtc")]
+    use lers_proto::CertificatePropertyList;
+    use lers_storage::CertName;
     use rcgen::{CertificateParams, KeyPair};
     use tempfile::TempDir;
     use time::OffsetDateTime;
@@ -206,13 +219,18 @@ mod tests {
         }
     }
 
-    fn metadata() -> Result<CertMetadata, Box<dyn Error>> {
+    fn bundle() -> Result<CertificateBundle, Box<dyn Error>> {
         let mut params =
             CertificateParams::new(vec!["example.com".to_owned(), "192.0.2.1".to_owned()])?;
         params.not_before = OffsetDateTime::UNIX_EPOCH;
         params.not_after = OffsetDateTime::UNIX_EPOCH + time::Duration::days(90);
-        let certificate = params.self_signed(&KeyPair::generate()?)?;
-        Ok(CertMetadata::from_leaf_der(certificate.der())?)
+        let key = KeyPair::generate()?;
+        let certificate = params.self_signed(&key)?;
+        Ok(CertificateBundle::try_new(
+            CertName::try_new("example.com")?,
+            certificate.pem(),
+            SecretString::from(key.serialize_pem()),
+        )?)
     }
 
     #[tokio::test]
@@ -227,17 +245,15 @@ mod tests {
         );
         let store = FsStore::new(dir.path().join("store"));
         let tenant = AccountId::try_new("corp")?;
-        let name = CertName::try_new("example.com")?;
-        let metadata = metadata()?;
+        let bundle = bundle()?;
         hook.run(&Deployment {
             tenant: &tenant,
-            name: &name,
             store: &store,
-            metadata: &metadata,
+            bundle: &bundle,
         })
         .await?;
         let env = fs::read_to_string(&output)?;
-        let current = store.certificate_path(&name);
+        let current = store.certificate_path(bundle.name());
         for expected in [
             "LERS_TENANT=corp".to_owned(),
             "LERS_CERT_NAME=example.com".to_owned(),
@@ -251,7 +267,7 @@ mod tests {
                 current.join("privkey.pem").display()
             ),
             "LERS_SUBJECTS=example.com 192.0.2.1".to_owned(),
-            format!("LERS_SERIAL={}", metadata.serial_hex),
+            format!("LERS_SERIAL={}", bundle.metadata().serial_hex),
             "LERS_NOT_AFTER=1970-04-01T00:00:00Z".to_owned(),
             format!("PATH={DEFAULT_PATH}"),
         ] {
@@ -272,6 +288,45 @@ mod tests {
                 .all(|name| ["PWD", "SHLVL", "_"].contains(name)),
             "{names:?}"
         );
+        assert!(!env.contains("LERS_CREDENTIALS_PATH="), "{env}");
+        Ok(())
+    }
+
+    #[cfg(feature = "mtc")]
+    #[tokio::test]
+    async fn hooks_see_the_credential_list_of_certificates_that_have_one()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let output = dir.path().join("credentials.txt");
+        let hook = hook(
+            "printf '%s' \"${LERS_CREDENTIALS_PATH-unset}\" > \"$OUTPUT\"",
+            &[("OUTPUT", output.to_str().ok_or("path is not UTF-8")?)],
+            10,
+        );
+        let store = FsStore::new(dir.path().join("store"));
+        let tenant = AccountId::try_new("corp")?;
+        // A `trust_anchor_id` property of 32473.100, the CA ID of a Merkle Tree Certificate.
+        let properties = CertificatePropertyList::from_bytes(&[
+            0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x81, 0xfd, 0x59, 0x64,
+        ])?;
+        let plain = bundle()?;
+        let with_properties = bundle()?.with_properties(Some(properties));
+        let credentials = store.credentials_path(with_properties.name());
+        for (bundle, expected) in [
+            (&plain, "unset"),
+            (
+                &with_properties,
+                credentials.to_str().ok_or("path is not UTF-8")?,
+            ),
+        ] {
+            hook.run(&Deployment {
+                tenant: &tenant,
+                store: &store,
+                bundle,
+            })
+            .await?;
+            assert_eq!(fs::read_to_string(&output)?, expected);
+        }
         Ok(())
     }
 
@@ -280,13 +335,11 @@ mod tests {
         let dir = TempDir::new()?;
         let store = FsStore::new(dir.path());
         let tenant = AccountId::try_new("corp")?;
-        let name = CertName::try_new("example.com")?;
-        let metadata = metadata()?;
+        let bundle = bundle()?;
         let deployment = Deployment {
             tenant: &tenant,
-            name: &name,
             store: &store,
-            metadata: &metadata,
+            bundle: &bundle,
         };
 
         let error = hook("echo 'reload failed' >&2; exit 3", &[], 10)

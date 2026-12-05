@@ -285,9 +285,8 @@ impl Daemon {
                 if let Some(deploy_hook) = deploy_hook {
                     let deployment = Deployment {
                         tenant: &tenant.name,
-                        name: bundle.name(),
                         store: renewer.store(),
-                        metadata: bundle.metadata(),
+                        bundle,
                     };
                     deploy_hook.run(&deployment).await?;
                 }

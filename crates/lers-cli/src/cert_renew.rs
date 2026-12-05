@@ -1,6 +1,10 @@
 //! `lers cert renew`.
 
+#[cfg(feature = "mtc")]
+use std::cell::RefCell;
 use std::error::Error;
+#[cfg(feature = "mtc")]
+use std::io;
 use std::io::Write;
 use std::num::NonZeroU16;
 
@@ -20,6 +24,8 @@ use crate::challenge_args::ChallengeArgs;
 use crate::challenge_setup::ChallengeSetup;
 use crate::cli_error::CliError;
 use crate::key_type::KeyType;
+#[cfg(feature = "mtc")]
+use crate::mtc_report;
 use crate::renewal_log;
 use crate::report;
 use crate::storage_args::StorageArgs;
@@ -195,7 +201,9 @@ impl RenewArgs {
     }
 
     /// Plans the renewal of a certificate and prints the plan. Returns the certificate, the plan
-    /// and the algorithm of the new key when it is to be renewed now.
+    /// and the algorithm of the new key when it is to be renewed now. With the `mtc` feature,
+    /// downloads the optional alternate chains of a certificate that is not renewed now when they
+    /// are due, unless this is a dry run.
     async fn plan(
         &self,
         renewer: &Renewer<FsStore>,
@@ -223,6 +231,10 @@ impl RenewArgs {
             )?;
         }
         if !plan.is_due() && !self.force {
+            #[cfg(feature = "mtc")]
+            if !self.dry_run {
+                download_alternates(renewer, &certificate, plan, out).await?;
+            }
             return Ok(None);
         }
         self.challenge
@@ -302,8 +314,38 @@ impl RenewArgs {
             "  Saved to       {}",
             renewer.store().certificate_path(&name).display()
         )?;
+        #[cfg(feature = "mtc")]
+        mtc_report::bundle(out, &bundle, &renewer.store().credentials_path(&name))?;
         Ok(())
     }
+}
+
+/// Downloads the optional alternate chains of a certificate that are due, such as the
+/// landmark-relative form of a Merkle Tree Certificate, saves them with the certificate and
+/// prints what happened to each. A failure does not fail the command, as
+/// draft-ietf-plants-merkle-tree-certs-09 §9.1 recommends: a later run downloads the chain.
+#[cfg(feature = "mtc")]
+async fn download_alternates(
+    renewer: &Renewer<FsStore>,
+    certificate: &ManagedCertificate,
+    plan: RenewalPlan,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let lines = RefCell::new(Vec::new());
+    let deploy = async |_: &CertificateBundle| -> Result<(), BoxError> { Ok(()) };
+    let on_event = async |event: &RenewalEvent<'_>| {
+        renewal_log::log_renewal_event(event);
+        if let Some(line) = mtc_report::alternate_event(event) {
+            lines.borrow_mut().push(line);
+        }
+    };
+    renewer
+        .download_alternates(certificate, plan, deploy, on_event)
+        .await;
+    for line in lines.into_inner() {
+        writeln!(out, "  Alternate      {line}")?;
+    }
+    Ok(())
 }
 
 async fn log_event(event: &RenewalEvent<'_>) {

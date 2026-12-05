@@ -32,6 +32,8 @@ mod dns_command;
 mod key_type;
 mod lers_config;
 mod log_level;
+#[cfg(feature = "mtc")]
+mod mtc_report;
 mod remote_address;
 mod remote_certificate;
 mod renewal_log;
