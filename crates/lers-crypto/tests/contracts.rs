@@ -145,14 +145,6 @@ fn defaults_follow_the_key_purpose() {
     );
 }
 
-/// The algorithms of keys that lers signs ACME requests with: every one except ML-DSA.
-fn account_key_algorithms() -> impl Iterator<Item = KeyAlgorithm> {
-    KeyAlgorithm::all()
-        .iter()
-        .copied()
-        .filter(|algorithm| algorithm.jws_algorithm().is_some())
-}
-
 #[test]
 fn jws_signatures_verify_for_every_account_key_algorithm() {
     let account_url = Url::parse("https://ca.example/acme/acct/1").expect("test URL must be valid");
@@ -160,7 +152,7 @@ fn jws_signatures_verify_for_every_account_key_algorithm() {
     let nonce = ReplayNonce::try_new("oFvnlFP1wIhRlYS2jTaXbA").expect("test nonce must be valid");
     let payload = base64url::encode(br#"{"identifiers":[]}"#);
 
-    for algorithm in account_key_algorithms() {
+    for &algorithm in KeyAlgorithm::all() {
         let signer = AcmeSigner::generate(algorithm).expect("signer generation must succeed");
         let jws = signer
             .sign_with_kid(&account_url, &nonce, &target, &payload)
@@ -220,6 +212,27 @@ fn verify(algorithm: KeyAlgorithm, pem: &SecretString, message: &[u8], signature
             UnparsedPublicKey::new(&signature::ED25519, key_pair.public_key())
                 .verify(message, signature_bytes)
         }
+        #[cfg(feature = "ml-dsa")]
+        KeyAlgorithm::MlDsa44 => verify_ml_dsa(
+            (&signature::ML_DSA_44_SIGNING, &signature::ML_DSA_44),
+            der,
+            message,
+            signature_bytes,
+        ),
+        #[cfg(feature = "ml-dsa")]
+        KeyAlgorithm::MlDsa65 => verify_ml_dsa(
+            (&signature::ML_DSA_65_SIGNING, &signature::ML_DSA_65),
+            der,
+            message,
+            signature_bytes,
+        ),
+        #[cfg(feature = "ml-dsa")]
+        KeyAlgorithm::MlDsa87 => verify_ml_dsa(
+            (&signature::ML_DSA_87_SIGNING, &signature::ML_DSA_87),
+            der,
+            message,
+            signature_bytes,
+        ),
         _ => {
             let key_pair =
                 aws_lc_rs::rsa::KeyPair::from_pkcs8(der).expect("RSA private key must load");
@@ -236,6 +249,29 @@ fn verify(algorithm: KeyAlgorithm, pem: &SecretString, message: &[u8], signature
     );
 }
 
+/// Verifies an ML-DSA signature with the public key of `der`, a private key of `algorithms`.
+#[cfg(feature = "ml-dsa")]
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a load failure means the test fails"
+)]
+fn verify_ml_dsa(
+    algorithms: (
+        &'static signature::PqdsaSigningAlgorithm,
+        &'static signature::PqdsaVerificationAlgorithm,
+    ),
+    der: &[u8],
+    message: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), aws_lc_rs::error::Unspecified> {
+    use aws_lc_rs::signature::KeyPair as _;
+
+    let (signing, verification) = algorithms;
+    let key_pair =
+        signature::PqdsaKeyPair::from_pkcs8(signing, der).expect("ML-DSA private key must load");
+    UnparsedPublicKey::new(verification, key_pair.public_key()).verify(message, signature_bytes)
+}
+
 #[test]
 fn key_change_is_signed_by_the_new_key_without_a_nonce() {
     let old = AcmeSigner::generate(KeyAlgorithm::EcP256).expect("signer generation must succeed");
@@ -243,7 +279,7 @@ fn key_change_is_signed_by_the_new_key_without_a_nonce() {
     let key_change_url =
         Url::parse("https://ca.example/acme/key-change").expect("test URL must be valid");
 
-    for algorithm in account_key_algorithms() {
+    for &algorithm in KeyAlgorithm::all() {
         let new = AcmeSigner::generate(algorithm).expect("signer generation must succeed");
         let jws = new
             .key_change(&key_change_url, &account_url, old.jwk())

@@ -1,7 +1,8 @@
-//! Tests of the ML-DSA certificate keys of the `ml-dsa` feature.
+//! Tests of the ML-DSA keys of the `ml-dsa` feature, as certificate keys and as account keys.
 //!
-//! The fixtures in `fixtures/rfc9881` are examples from RFC 9881 Appendix C, where every private
-//! key is derived from the seed 00 01 02 … 1f:
+//! Account key thumbprints are checked against RFC 9964 Appendix A. The fixtures in
+//! `fixtures/rfc9881` are examples from RFC 9881 Appendix C, where every private key is derived
+//! from the seed 00 01 02 … 1f:
 //!
 //! | File | Example |
 //! |---|---|
@@ -17,13 +18,15 @@ use aws_lc_rs::signature::{self, PqdsaVerificationAlgorithm, UnparsedPublicKey};
 use lers_crypto::{
     AcmeSigner, CryptoError, CsrBuilder, KeyAlgorithm, PrivateKeyMaterial, certified_key_from_pem,
 };
-use lers_proto::SubjectId;
+use lers_proto::{ReplayNonce, SubjectId, base64url};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer};
 use secrecy::{ExposeSecret as _, SecretString};
+use url::Url;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::certification_request::X509CertificationRequest;
 use x509_parser::prelude::FromDer as _;
+use x509_parser::x509::SubjectPublicKeyInfo;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -39,7 +42,11 @@ struct ParameterSet {
     algorithm: KeyAlgorithm,
     /// The OID of `id-ml-dsa-*` (RFC 9881 §2).
     oid: &'static str,
+    /// The JWS algorithm of RFC 9964.
+    jws: &'static str,
     verification: &'static PqdsaVerificationAlgorithm,
+    /// The size of a signature in bytes (FIPS 204 Table 2).
+    signature_len: usize,
     /// The private key in the seed format.
     seed_pem: &'static str,
     /// Its public key, as a `SubjectPublicKeyInfo`.
@@ -49,7 +56,9 @@ struct ParameterSet {
 const ML_DSA_44: ParameterSet = ParameterSet {
     algorithm: KeyAlgorithm::MlDsa44,
     oid: "2.16.840.1.101.3.4.3.17",
+    jws: "ML-DSA-44",
     verification: &signature::ML_DSA_44,
+    signature_len: 2420,
     seed_pem: ML_DSA_44_SEED,
     public_pem: include_str!("fixtures/rfc9881/ml-dsa-44-public.pem"),
 };
@@ -57,7 +66,9 @@ const ML_DSA_44: ParameterSet = ParameterSet {
 const ML_DSA_65: ParameterSet = ParameterSet {
     algorithm: KeyAlgorithm::MlDsa65,
     oid: "2.16.840.1.101.3.4.3.18",
+    jws: "ML-DSA-65",
     verification: &signature::ML_DSA_65,
+    signature_len: 3309,
     seed_pem: ML_DSA_65_SEED,
     public_pem: include_str!("fixtures/rfc9881/ml-dsa-65-public.pem"),
 };
@@ -65,7 +76,9 @@ const ML_DSA_65: ParameterSet = ParameterSet {
 const ML_DSA_87: ParameterSet = ParameterSet {
     algorithm: KeyAlgorithm::MlDsa87,
     oid: "2.16.840.1.101.3.4.3.19",
+    jws: "ML-DSA-87",
     verification: &signature::ML_DSA_87,
+    signature_len: 4627,
     seed_pem: ML_DSA_87_SEED,
     public_pem: include_str!("fixtures/rfc9881/ml-dsa-87-public.pem"),
 };
@@ -232,20 +245,62 @@ fn certified_key_loads_the_rfc9881_certificate() -> TestResult {
 }
 
 #[test]
-fn ml_dsa_keys_do_not_sign_acme_requests() -> TestResult {
+fn account_key_thumbprints_match_the_rfc9964_examples() -> TestResult {
+    // The `kid` values of RFC 9964 Appendix A, whose keys come from a seed of 32 zero bytes.
+    let examples = [
+        (&ML_DSA_44, "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o"),
+        (&ML_DSA_65, "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM"),
+        (&ML_DSA_87, "tRn1JNIkgMsABVQBlXeDHxAIcclh-2IX0UdDEzPt5XU"),
+    ];
+    for (set, thumbprint) in examples {
+        // A key in the seed format ends with its seed.
+        let mut der = pkcs8_der(set.seed_pem)?;
+        let seed_start = der.len() - 32;
+        der[seed_start..].fill(0);
+        let signer = AcmeSigner::new(PrivateKeyMaterial::from_pkcs8_der(&der)?)?;
+        assert_eq!(
+            signer.thumbprint().as_str(),
+            thumbprint,
+            "{}",
+            set.algorithm
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn account_keys_sign_acme_requests_with_akp_jwks() -> TestResult {
+    let nonce = ReplayNonce::try_new("oFvnlFP1wIhRlYS2jTaXbA")?;
+    let url = Url::parse("https://ca.example/acme/new-acct")?;
+    let payload = base64url::encode(br#"{"termsOfServiceAgreed":true}"#);
     for set in PARAMETER_SETS {
-        assert_eq!(set.algorithm.jws_algorithm(), None);
-        for result in [
-            AcmeSigner::generate(set.algorithm),
-            AcmeSigner::new(load(set.seed_pem)?),
-        ] {
-            assert!(
-                matches!(&result, Err(CryptoError::UnsupportedKey { reason })
-                    if reason.contains("does not sign ACME requests")),
-                "{}: {result:?}",
-                set.algorithm
-            );
-        }
+        let signer = AcmeSigner::new(load(set.seed_pem)?)?;
+        let jws = signer.sign_with_jwk(&nonce, &url, &payload)?;
+        let header: serde_json::Value =
+            serde_json::from_slice(&base64url::decode(&jws.protected)?)?;
+        assert_eq!(header["alg"], set.jws, "{}", set.algorithm);
+
+        // The JWK carries the public key of the RFC 9881 example in its FIPS 204 encoding.
+        let spki = SubjectPublicKeyInfoDer::from_pem_slice(set.public_pem.as_bytes())?;
+        let (_, info) = SubjectPublicKeyInfo::from_der(spki.as_ref())?;
+        let public_key = info.subject_public_key.data.as_ref();
+        assert_eq!(
+            header["jwk"],
+            serde_json::json!({
+                "alg": set.jws,
+                "kty": "AKP",
+                "pub": base64url::encode(public_key),
+            }),
+            "{}",
+            set.algorithm
+        );
+
+        // Pure ML-DSA with the empty context string, as RFC 9964 requires.
+        let signature = base64url::decode(&jws.signature)?;
+        assert_eq!(signature.len(), set.signature_len, "{}", set.algorithm);
+        let signing_input = format!("{}.{}", jws.protected, jws.payload);
+        UnparsedPublicKey::new(set.verification, public_key)
+            .verify(signing_input.as_bytes(), &signature)?;
     }
     Ok(())
 }

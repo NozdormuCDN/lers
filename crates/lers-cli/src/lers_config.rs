@@ -164,8 +164,7 @@ pub(crate) struct TenantSettings {
     /// Whether the terms of service are agreed to.
     #[serde(default)]
     pub(crate) terms_of_service: TosSetting,
-    /// Account key algorithm; defaults to [`KeyAlgorithm::ACCOUNT_DEFAULT`]. ML-DSA algorithms
-    /// are for certificate keys only.
+    /// Account key algorithm; defaults to [`KeyAlgorithm::ACCOUNT_DEFAULT`].
     #[serde(default = "default_account_key")]
     pub(crate) account_key: KeyAlgorithm,
     /// External Account Binding (EAB).
@@ -468,13 +467,6 @@ impl LersConfig {
                 return Err(ConfigIssue::Invalid(format!(
                     "duplicate tenant name `{}`",
                     tenant.name
-                )));
-            }
-            if tenant.account_key.jws_algorithm().is_none() {
-                return Err(ConfigIssue::Invalid(format!(
-                    "tenant `{}`: `{}` is for certificate keys only and cannot be the \
-                     `account_key`",
-                    tenant.name, tenant.account_key
                 )));
             }
             for certificate in &tenant.certificates {
@@ -923,25 +915,17 @@ kind = "memory"
 
     #[cfg(feature = "ml-dsa")]
     #[test]
-    fn ml_dsa_keys_are_certificate_keys_only() -> Result<(), CliError> {
-        let tenant = format!("{MINIMAL}\n[[tenant]]\nname = \"lab\"\ndirectory = \"pebble\"\n");
-        let certificate = "\n[[tenant.certificate]]\nname = \"www.example.com\"\n\
-                           subjects = [\"www.example.com\"]\nchallenge = \"http-01\"\n\
-                           key_type = \"ml-dsa-65\"\n";
-        let config = LersConfig::from_toml(&format!("{tenant}{certificate}"))
-            .map_err(|issue| issue.at(Path::new("lab")))?;
+    fn ml_dsa_keys_can_be_account_and_certificate_keys() -> Result<(), CliError> {
+        let config = LersConfig::from_toml(&format!(
+            "{MINIMAL}\n[[tenant]]\nname = \"lab\"\ndirectory = \"pebble\"\n\
+             account_key = \"ml-dsa-87\"\n\n[[tenant.certificate]]\nname = \"www.example.com\"\n\
+             subjects = [\"www.example.com\"]\nchallenge = \"http-01\"\nkey_type = \"ml-dsa-65\"\n"
+        ))
+        .map_err(|issue| issue.at(Path::new("lab")))?;
+        assert_eq!(config.tenants[0].account_key, KeyAlgorithm::MlDsa87);
         assert_eq!(
             config.tenants[0].certificates[0].key_type,
             KeyAlgorithm::MlDsa65
-        );
-
-        let reason = invalid(&tenant.replace(
-            "directory = \"pebble\"",
-            "directory = \"pebble\"\naccount_key = \"ml-dsa-65\"",
-        ));
-        assert_eq!(
-            reason,
-            "tenant `lab`: `ml-dsa-65` is for certificate keys only and cannot be the `account_key`"
         );
         Ok(())
     }

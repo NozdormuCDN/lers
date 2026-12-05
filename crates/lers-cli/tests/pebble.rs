@@ -353,6 +353,97 @@ async fn pebble_updates_the_contact_and_rolls_over_the_key_with_the_cli() -> Tes
     Ok(())
 }
 
+/// Pebble verifies the ML-DSA signatures of an account's requests, finds the thumbprint of its
+/// `AKP` JWK in the HTTP-01 key authorization, issues a certificate for an ML-DSA key, and
+/// accepts a rollover whose inner JWS the new ML-DSA key signs.
+#[cfg(feature = "ml-dsa")]
+#[tokio::test]
+#[ignore = "requires Pebble: docker compose -f docker-compose.pebble.yml up -d"]
+async fn pebble_accepts_ml_dsa_account_and_certificate_keys_with_the_cli() -> TestResult {
+    use lers_storage::{CertName, CertStore as _};
+
+    let dir = TempDir::new()?;
+    let storage = path_str(dir.path())?;
+    let account = |args: &[&str]| {
+        lers(
+            &[
+                &["account"],
+                args,
+                &["--ca-bundle", MINICA, "--storage", storage],
+            ]
+            .concat(),
+        )
+    };
+    let run = account(&[
+        "register",
+        "--server",
+        "pebble",
+        "--accept-tos",
+        "--key-type",
+        "ml-dsa-65",
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    let run = account(&["info"]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        field(&run.stdout, "Account key").is_some_and(|key| key.starts_with("ml-dsa-65 ")),
+        "{}",
+        run.stdout
+    );
+
+    let host = host_ip()?.to_string();
+    {
+        let _ports = VALIDATION_PORTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let run = lers(&[
+            "cert",
+            "issue",
+            "-d",
+            &host,
+            "--key-type",
+            "ml-dsa-44",
+            "--http-listen",
+            "[::]:5002",
+            "--ca-bundle",
+            MINICA,
+            "--storage",
+            storage,
+        ]);
+        assert!(run.success, "{}", run.stderr);
+    }
+    let bundle = FsStore::new(dir.path())
+        .load_certificate(&CertName::try_new(&host)?)
+        .await?
+        .ok_or("no saved certificate")?;
+    let key = PrivateKeyMaterial::from_pkcs8_pem(bundle.private_key_pem())?;
+    assert_eq!(key.algorithm(), KeyAlgorithm::MlDsa44);
+
+    let run = account(&["key-rollover", "--key-type", "ml-dsa-87"]);
+    assert!(run.success, "{}", run.stderr);
+    let run = account(&["info"]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        field(&run.stdout, "Account key").is_some_and(|key| key.starts_with("ml-dsa-87 ")),
+        "{}",
+        run.stdout
+    );
+
+    let run = lers(&[
+        "cert",
+        "revoke",
+        "-n",
+        &host,
+        "--yes",
+        "--ca-bundle",
+        MINICA,
+        "--storage",
+        storage,
+    ]);
+    assert!(run.success, "{}", run.stderr);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Pebble: docker compose -f docker-compose.pebble.yml up -d"]
 fn pebble_daemon_registers_issues_deploys_and_resumes() -> TestResult {

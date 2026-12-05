@@ -146,7 +146,8 @@ directory = "letsencrypt-staging"
 contact = ["mailto:ops@example.com"]
 terms_of_service = "agreed"
 # Account key algorithm. Defaults to ec-p256 because RFC 8555 §6.2 requires every server to
-# implement ES256.
+# implement ES256. A lers built with the ml-dsa feature also accepts ml-dsa-44, ml-dsa-65 and
+# ml-dsa-87, which sign requests as RFC 9964 specifies, if the CA accepts ML-DSA account keys.
 account_key = "ec-p256"
 
 [[tenant.certificate]]
@@ -158,7 +159,7 @@ challenge = "http-01"
 # webroot = "/var/www/html"
 # Certificate key algorithm. Defaults to ec-p384, following Let's Encrypt's recommendation of
 # 2026-12-03; rsa3072 is the recommended RSA size. A lers built with the ml-dsa feature also
-# accepts ml-dsa-44, ml-dsa-65 and ml-dsa-87 here, but not for account_key.
+# accepts ml-dsa-44, ml-dsa-65 and ml-dsa-87.
 key_type = "ec-p384"
 # Prefer the alternate chain whose topmost certificate is issued by this common name:
 # preferred_chain = "ISRG Root X2"

@@ -1,4 +1,5 @@
-//! ML-DSA (FIPS 204) certificate keys.
+//! ML-DSA (FIPS 204) keys: certificate keys, which sign CSRs as RFC 9881 specifies for X.509, and
+//! account keys, which sign ACME requests as RFC 9964 specifies for JWS.
 //!
 //! Keys are stored as PKCS#8 in the private key formats of RFC 9881 §6. lers generates keys in
 //! the seed format, which RFC 9881 recommends, and loads keys in any of the three formats.
@@ -8,6 +9,7 @@ use aws_lc_rs::signature::{
     KeyPair as _, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair,
     PqdsaSigningAlgorithm,
 };
+use lers_proto::{Jwk, MlDsaParameterSet};
 use rcgen::{
     PKCS_ML_DSA_44, PKCS_ML_DSA_65, PKCS_ML_DSA_87, PublicKeyData, SignatureAlgorithm, SigningKey,
 };
@@ -24,6 +26,8 @@ struct ParameterSet {
     signing: &'static PqdsaSigningAlgorithm,
     /// The X.509 signature algorithm that rcgen writes into a CSR signed with such a key.
     x509: &'static SignatureAlgorithm,
+    /// The parameter set that the JWK of such an account key names.
+    jose: MlDsaParameterSet,
 }
 
 static PARAMETER_SETS: [ParameterSet; 3] = [
@@ -31,16 +35,19 @@ static PARAMETER_SETS: [ParameterSet; 3] = [
         algorithm: KeyAlgorithm::MlDsa44,
         signing: &ML_DSA_44_SIGNING,
         x509: &PKCS_ML_DSA_44,
+        jose: MlDsaParameterSet::MlDsa44,
     },
     ParameterSet {
         algorithm: KeyAlgorithm::MlDsa65,
         signing: &ML_DSA_65_SIGNING,
         x509: &PKCS_ML_DSA_65,
+        jose: MlDsaParameterSet::MlDsa65,
     },
     ParameterSet {
         algorithm: KeyAlgorithm::MlDsa87,
         signing: &ML_DSA_87_SIGNING,
         x509: &PKCS_ML_DSA_87,
+        jose: MlDsaParameterSet::MlDsa87,
     },
 ];
 
@@ -67,6 +74,34 @@ pub(crate) fn detect(der: &[u8]) -> Option<KeyAlgorithm> {
         .map(|set| set.algorithm)
 }
 
+/// Loads an ML-DSA private key with aws-lc-rs.
+fn load(key: &PrivateKeyMaterial) -> Result<(PqdsaKeyPair, &'static ParameterSet), CryptoError> {
+    let rejected = || CryptoError::UnsupportedKey {
+        reason: "key does not match the declared algorithm",
+    };
+    let set = parameter_set(key.algorithm()).ok_or_else(rejected)?;
+    let key_pair =
+        PqdsaKeyPair::from_pkcs8(set.signing, key.pkcs8_der()).map_err(|_| rejected())?;
+    Ok((key_pair, set))
+}
+
+/// Loads an ML-DSA account key and returns it with its `AKP` JWK, which carries the public key in
+/// its FIPS 204 encoding (RFC 9964).
+pub(crate) fn account_key(key: &PrivateKeyMaterial) -> Result<(PqdsaKeyPair, Jwk), CryptoError> {
+    let (key_pair, set) = load(key)?;
+    let jwk = Jwk::from_ml_dsa(set.jose, key_pair.public_key().as_ref());
+    Ok((key_pair, jwk))
+}
+
+/// Signs with pure ML-DSA and the empty context string, which both RFC 9881 §3 (for X.509) and
+/// RFC 9964 (for JWS) prescribe.
+pub(crate) fn sign(key_pair: &PqdsaKeyPair, message: &[u8]) -> Result<Vec<u8>, Unspecified> {
+    let mut signature = vec![0; key_pair.algorithm().signature_len()];
+    let length = key_pair.sign(message, &mut signature)?;
+    signature.truncate(length);
+    Ok(signature)
+}
+
 /// An ML-DSA certificate key that signs a CSR through rcgen.
 ///
 /// rcgen 0.14 can generate ML-DSA keys but not load them: `KeyPair::from_pkcs8_der_and_sign_algo`
@@ -80,12 +115,7 @@ pub(crate) struct CsrSigner {
 impl CsrSigner {
     /// Loads an ML-DSA private key.
     pub(crate) fn new(key: &PrivateKeyMaterial) -> Result<Self, CryptoError> {
-        let rejected = || CryptoError::UnsupportedKey {
-            reason: "key does not match the declared algorithm",
-        };
-        let set = parameter_set(key.algorithm()).ok_or_else(rejected)?;
-        let key_pair =
-            PqdsaKeyPair::from_pkcs8(set.signing, key.pkcs8_der()).map_err(|_| rejected())?;
+        let (key_pair, set) = load(key)?;
         Ok(Self {
             key_pair,
             x509: set.x509,
@@ -107,12 +137,6 @@ impl SigningKey for CsrSigner {
     /// Signs with pure ML-DSA and the empty context string, as RFC 9881 §3 does for the
     /// signatures of certificates and CRLs.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        let mut signature = vec![0; self.key_pair.algorithm().signature_len()];
-        let length = self
-            .key_pair
-            .sign(message, &mut signature)
-            .map_err(|_| rcgen::Error::RingUnspecified)?;
-        signature.truncate(length);
-        Ok(signature)
+        sign(&self.key_pair, message).map_err(|_| rcgen::Error::RingUnspecified)
     }
 }
