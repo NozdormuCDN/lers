@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use lers_core::{
     AccountBound, AcmeClient, BoxError, CheckOutcome, Checked, ExternalAccountKey, Issuer,
-    ManagedCertificate, NewAccountOptions, RenewalEvent, RenewalReason, Renewer, RetryPolicy,
-    SolverSet, TermsOfService, Unregistered,
+    ManagedCertificate, NewAccountOptions, Proxy, RenewalEvent, RenewalReason, Renewer,
+    RetryPolicy, SolverSet, TermsOfService, Unregistered,
 };
-use lers_dns::{DynDnsProvider, ProviderRegistry, ZoneLocator};
+use lers_dns::{DynDnsProvider, ProviderOptions, ProviderRegistry, ZoneLocator};
 use lers_solver::{CleanupReaper, ReaperOptions, WebrootSolver};
 use lers_storage::{
     AccountId, AccountStore, CertName, CertificateBundle, FsStore, StorageError, StorageLock,
@@ -32,7 +32,7 @@ use crate::daemon_event::DaemonEvent;
 use crate::daemon_signals::{DaemonSignal, DaemonSignals};
 use crate::deploy_hook::Deployment;
 use crate::lers_config::{CertificateSettings, LersConfig, TenantSettings};
-use crate::trust_args::TrustArgs;
+use crate::trust_args;
 
 /// Delay before connecting a tenant again after its first failure; it doubles with each further
 /// failure, up to [`MAX_TENANT_RETRY`].
@@ -47,8 +47,16 @@ const STORAGE_LOCK_POLL: Duration = Duration::from_secs(1);
 /// Delay before the next round when the storage lock cannot be taken at all.
 const STORAGE_LOCK_RETRY: Duration = Duration::from_mins(1);
 
-/// A configuration and what its dns-01 certificates share.
-pub(crate) type LoadedConfig = (LersConfig, DnsSetup);
+/// A configuration with what loading it sets up.
+pub(crate) struct LoadedConfig {
+    /// The configuration.
+    pub(crate) config: LersConfig,
+    /// The proxy of the HTTP requests to the CAs and to the DNS provider APIs, with its password
+    /// read from its file.
+    pub(crate) proxy: Option<Proxy>,
+    /// What the dns-01 certificates share.
+    pub(crate) dns: DnsSetup,
+}
 
 /// What the dns-01 certificates of a configuration share.
 pub(crate) struct DnsSetup {
@@ -61,11 +69,16 @@ pub(crate) struct DnsSetup {
     check_propagation: bool,
 }
 
-/// Reads and validates the configuration file, builds its DNS providers, checks the files it
-/// names and, if a certificate uses dns-01, sets up the zone locator.
+/// Reads and validates the configuration file, builds its proxy and its DNS providers, checks the
+/// files it names and, if a certificate uses dns-01, sets up the zone locator.
 pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, CliError> {
     let mut config = LersConfig::load(path)?;
-    let providers = config.build_dns_providers(&ProviderRegistry::with_builtin_providers())?;
+    let proxy = config.daemon.proxy()?;
+    let options = ProviderOptions {
+        proxy: proxy.clone(),
+    };
+    let providers =
+        config.build_dns_providers(&ProviderRegistry::with_builtin_providers(), &options)?;
     config.check_files(path)?;
     let zone_locator = if config.uses_dns01() {
         Some(challenge_setup::zone_locator(&config.daemon.dns_resolvers)?)
@@ -77,7 +90,7 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, CliError> {
         zone_locator,
         check_propagation: config.daemon.dns_propagation_check,
     };
-    Ok((config, dns))
+    Ok(LoadedConfig { config, proxy, dns })
 }
 
 /// Daemon runtime.
@@ -97,6 +110,8 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, CliError> {
 pub(crate) struct Daemon {
     config_path: PathBuf,
     config: LersConfig,
+    /// The proxy of the HTTP requests to the CAs; the DNS providers keep their own.
+    proxy: Option<Proxy>,
     dns: DnsSetup,
     renewer: Renewer<FsStore>,
     servers: ChallengeServers,
@@ -156,7 +171,7 @@ impl Daemon {
     /// called within a Tokio runtime.
     pub(crate) async fn start(
         config_path: PathBuf,
-        (config, dns): LoadedConfig,
+        LoadedConfig { config, proxy, dns }: LoadedConfig,
     ) -> Result<Self, CliError> {
         let mut servers = ChallengeServers::new();
         servers
@@ -169,6 +184,7 @@ impl Daemon {
             cleanup_timeout,
             config_path,
             config,
+            proxy,
             dns,
             servers,
             cas: BTreeMap::new(),
@@ -298,6 +314,7 @@ impl Daemon {
         H: AsyncFn(&DaemonEvent<'_>),
     {
         let store = self.renewer.store();
+        let proxy = self.proxy.as_ref();
         for tenant in &self.config.tenants {
             let failures = match self.tenants.get(&tenant.name) {
                 None => 0,
@@ -335,7 +352,7 @@ impl Daemon {
                     failures
                 }
             };
-            let state = match connect_account(&mut self.cas, store, tenant).await {
+            let state = match connect_account(&mut self.cas, store, tenant, proxy).await {
                 Ok((mut client, restored)) => {
                     let event = if restored.is_some() {
                         DaemonEvent::AccountRestored {
@@ -474,7 +491,7 @@ impl Daemon {
     where
         H: AsyncFn(&DaemonEvent<'_>),
     {
-        let (config, dns) = match load_config(&self.config_path) {
+        let LoadedConfig { config, proxy, dns } = match load_config(&self.config_path) {
             Ok(loaded) => loaded,
             Err(error) => {
                 hook(&DaemonEvent::ConfigReloadFailed { error: &error }).await;
@@ -491,6 +508,7 @@ impl Daemon {
         }
         self.renewer = renewer(&config);
         self.config = config;
+        self.proxy = proxy;
         self.dns = dns;
         self.cas.clear();
         self.tenants.clear();
@@ -582,6 +600,7 @@ async fn connect_account(
     cas: &mut BTreeMap<CaEndpoint, AcmeClient<Unregistered>>,
     store: &FsStore,
     tenant: &TenantSettings,
+    proxy: Option<&Proxy>,
 ) -> Result<(AcmeClient<AccountBound>, Option<StoredAccount>), CliError> {
     let directory = tenant.directory.url();
     let saved = store.load_account(&tenant.name).await?;
@@ -594,7 +613,7 @@ async fn connect_account(
             configured: directory.to_string(),
         });
     }
-    let client = ca_client(cas, tenant).await?;
+    let client = ca_client(cas, tenant, proxy).await?;
     if let Some(saved) = saved {
         let (saved, client) =
             account_args::restore_account(&client, store, &tenant.name, saved).await?;
@@ -677,10 +696,12 @@ async fn sync_contact(
     Ok(Some(contact))
 }
 
-/// Returns the client of the tenant's CA, connecting to the CA unless another tenant did.
+/// Returns the client of the tenant's CA, connecting to the CA through `proxy` unless another
+/// tenant did.
 async fn ca_client(
     cas: &mut BTreeMap<CaEndpoint, AcmeClient<Unregistered>>,
     tenant: &TenantSettings,
+    proxy: Option<&Proxy>,
 ) -> Result<AcmeClient<Unregistered>, CliError> {
     let endpoint = CaEndpoint {
         directory: tenant.directory.url().clone(),
@@ -689,7 +710,8 @@ async fn ca_client(
     if let Some(client) = cas.get(&endpoint) {
         return Ok(client.clone());
     }
-    let transport = TrustArgs::new(tenant.ca_bundle.clone()).transport()?;
+    let anchors = trust_args::anchors(tenant.ca_bundle.as_deref())?;
+    let transport = trust_args::transport(anchors, proxy.cloned())?;
     let client =
         AcmeClient::connect(transport, &endpoint.directory, RetryPolicy::default()).await?;
     cas.insert(endpoint, client.clone());

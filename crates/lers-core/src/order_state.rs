@@ -4,9 +4,9 @@ use crate::sealed::Sealed;
 
 /// State marker for [`OrderFlow`](crate::OrderFlow).
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` 不是 `OrderFlow` 的状态 / `{Self}` is not an `OrderFlow` state",
-    label = "这里需要订单状态标记 / an order state marker is required here",
-    note = "订单状态依次为 `Pending` → `Ready` → `Processing` → `Valid`，只能由 lers-core 转换得到 / order states advance `Pending` → `Ready` → `Processing` → `Valid` and are produced only by lers-core"
+    message = "`{Self}` is not an `OrderFlow` state",
+    label = "an order state marker is required here",
+    note = "orders advance from `Pending` to `Ready`, `Processing` and `Valid`, and only lers-core produces these states"
 )]
 pub trait OrderState: Sealed {
     /// RFC 8555 order status that this marker represents.

@@ -7,7 +7,7 @@ use std::time::Duration;
 use http::{Method, StatusCode};
 use lers_dns::{
     CloudflareDnsConfig, CloudflareDnsProvider, DnsError, DnsProvider, ProviderConfig,
-    ProviderRegistry,
+    ProviderOptions, ProviderRegistry,
 };
 use serde_json::{Value, json};
 
@@ -444,7 +444,7 @@ fn the_registry_builds_the_provider_from_toml() -> TestResult {
         "api_token = \"{TOKEN}\"\nzone_id = \"{ZONE_ID}\"\nttl = 300\npropagation_timeout_secs = 600"
     ))?;
 
-    let provider = registry.build("cloudflare", &config)?;
+    let provider = registry.build("cloudflare", &config, &ProviderOptions::default())?;
 
     assert_eq!(provider.name(), "cloudflare");
     let propagation = provider.propagation();
@@ -465,7 +465,7 @@ fn unusable_settings_are_rejected() -> TestResult {
     ] {
         let config: ProviderConfig = toml::from_str(settings)?;
         let error = registry
-            .build("cloudflare", &config)
+            .build("cloudflare", &config, &ProviderOptions::default())
             .expect_err("the settings are invalid");
         assert!(
             matches!(error, DnsError::InvalidConfig { .. }),

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use lers_dns::{
     ConcurrencyPolicy, DnsError, DnsProvider, DynDnsProvider, ExecDnsConfig, ExecDnsProvider,
-    MemoryDnsProvider, ProviderConfig, ProviderRegistry, ZoneLocator,
+    MemoryDnsProvider, ProviderConfig, ProviderOptions, ProviderRegistry, ZoneLocator,
 };
 use lers_proto::{Dns01TxtValue, DnsName, Fqdn};
 use secrecy::{ExposeSecret, SecretString};
@@ -100,7 +100,7 @@ async fn registry_builds_builtin_providers_from_toml() {
     let config: ProviderConfig =
         toml::from_str(r#"concurrency = "keyed-by-zone""#).expect("TOML must be valid");
     let provider = registry
-        .build("memory", &config)
+        .build("memory", &config, &ProviderOptions::default())
         .expect("memory provider must build from TOML");
     assert_eq!(provider.name(), "memory");
     assert_eq!(
@@ -125,7 +125,11 @@ fn registry_rejects_unknown_kind_and_invalid_config() {
     let registry = ProviderRegistry::with_builtin_providers();
 
     let error = registry
-        .build("no-such-provider", &ProviderConfig::default())
+        .build(
+            "no-such-provider",
+            &ProviderConfig::default(),
+            &ProviderOptions::default(),
+        )
         .expect_err("an unregistered kind must be rejected");
     assert!(
         matches!(&error, DnsError::UnknownProvider { kind } if kind == "no-such-provider"),
@@ -158,7 +162,7 @@ fn registry_rejects_unknown_kind_and_invalid_config() {
     for (kind, text, message) in cases {
         let config: ProviderConfig = toml::from_str(text).expect("TOML must be valid");
         let error = registry
-            .build(kind, &config)
+            .build(kind, &config, &ProviderOptions::default())
             .expect_err("an invalid configuration must be rejected");
         assert!(
             matches!(&error, DnsError::InvalidConfig { kind: rejected, source }
@@ -179,7 +183,7 @@ fn registry_reads_no_file_references_until_they_are_resolved() {
     let registry = ProviderRegistry::with_builtin_providers();
 
     let error = registry
-        .build("memory", &config)
+        .build("memory", &config, &ProviderOptions::default())
         .expect_err("the registry must not read the file");
     assert!(
         matches!(&error, DnsError::InvalidConfig { source, .. }
@@ -191,7 +195,7 @@ fn registry_reads_no_file_references_until_they_are_resolved() {
         .resolve_file_references()
         .expect("the file reference must resolve");
     let provider = registry
-        .build("memory", &config)
+        .build("memory", &config, &ProviderOptions::default())
         .expect("the setting from the file must be valid");
     assert_eq!(
         provider.concurrency_policy(),
@@ -222,7 +226,7 @@ async fn exec_provider_receives_credentials_from_files() {
     assert!(!debug.contains("s3cr3t-token"), "{debug}");
 
     let provider = ProviderRegistry::with_builtin_providers()
-        .build("exec", &config)
+        .build("exec", &config, &ProviderOptions::default())
         .expect("the exec provider must build");
     provider
         .present(&challenge_fqdn("example.com"), &txt_value(7))

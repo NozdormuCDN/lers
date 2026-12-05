@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use http::{Method, StatusCode};
 use lers_dns::{
-    AlibabaDnsConfig, AlibabaDnsProvider, DnsError, DnsProvider, ProviderConfig, ProviderRegistry,
+    AlibabaDnsConfig, AlibabaDnsProvider, DnsError, DnsProvider, ProviderConfig, ProviderOptions,
+    ProviderRegistry,
 };
 use lers_proto::{Dns01TxtValue, Fqdn};
 use serde_json::{Value, json};
@@ -442,7 +443,7 @@ fn the_registry_builds_the_provider_from_toml() -> TestResult {
          ttl = 60\npropagation_timeout_secs = 900"
     ))?;
 
-    let provider = registry.build("alidns", &config)?;
+    let provider = registry.build("alidns", &config, &ProviderOptions::default())?;
 
     assert_eq!(provider.name(), "alidns");
     let propagation = provider.propagation();
@@ -480,7 +481,7 @@ fn unusable_settings_are_rejected() -> TestResult {
     ] {
         let config: ProviderConfig = toml::from_str(&settings)?;
         let error = registry
-            .build("alidns", &config)
+            .build("alidns", &config, &ProviderOptions::default())
             .expect_err("the settings are invalid");
         assert!(
             matches!(error, DnsError::InvalidConfig { .. }),

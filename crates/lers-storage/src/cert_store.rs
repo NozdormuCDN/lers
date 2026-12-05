@@ -4,10 +4,10 @@ use crate::storage_error::StorageError;
 
 /// Certificate store.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` 没有实现 `lers_storage::CertStore` / `{Self}` cannot store certificates",
-    label = "这里需要证书存储 / a certificate store is required here",
-    note = "实现 `load_certificate`、`save_certificate` 与 `list_certificates`；保存必须原子，读取方不能看到私钥与证书链不匹配的中间状态 / saves must be atomic so readers never observe a key/chain mismatch",
-    note = "内置实现：`MemoryStore`、`FsStore` / built-in stores: `MemoryStore`, `FsStore`"
+    message = "`{Self}` cannot store certificates",
+    label = "a certificate store is required here",
+    note = "implement `load_certificate`, `save_certificate` and `list_certificates`; a save must be atomic, so that readers never see a private key and a chain that do not match",
+    note = "built-in stores: `MemoryStore` and `FsStore`"
 )]
 pub trait CertStore: Send + Sync {
     /// Loads a certificate, returning `Ok(None)` if it does not exist.

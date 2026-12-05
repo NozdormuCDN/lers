@@ -3,9 +3,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{ArgGroup, Args, Subcommand};
-use lers_core::{AcmeClient, AriUsage, CoreError, RenewalPolicy, ReqwestTransport, RetryPolicy};
+use lers_core::{AcmeClient, CoreError, RenewalPolicy, ReqwestTransport, RetryPolicy};
 use lers_proto::RenewalInfo;
-use lers_storage::{CertMetadata, CertName, CertStore, CertificateBundle, FsStore};
+use lers_storage::{
+    CertMetadata, CertName, CertStore, CertificateBundle, FsStore, RenewalStateStore,
+};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use time::OffsetDateTime;
@@ -17,6 +19,7 @@ use crate::cert_renew::RenewArgs;
 use crate::cli_error::CliError;
 #[cfg(feature = "mtc")]
 use crate::mtc_report;
+use crate::proxy_args::ProxyArgs;
 use crate::remote_address::RemoteAddress;
 use crate::remote_certificate;
 use crate::report;
@@ -49,8 +52,12 @@ pub(crate) enum CertCommand {
     Revoke(RevokeArgs),
     /// Show certificate metadata and renewal decisions, from storage, a file or a TLS server
     ///
-    /// With `--server`, the CA's ARI suggested window (RFC 9773) for the certificate of `--file`
-    /// or `--remote` is shown too, and the renewal decision follows it.
+    /// For a stored certificate, the renewal state that `lers cert renew` and `lers daemon` save
+    /// is shown too: the CA's ARI suggested window (RFC 9773), when it is fetched again and the
+    /// last failed renewal. The renewal decision follows the saved window and the delay that
+    /// failures put on the next attempt, as theirs does with the default options. With
+    /// `--server`, the window for the certificate of `--file` or `--remote` is fetched from the
+    /// CA, and the renewal decision follows it.
     #[cfg_attr(feature = "mtc", doc = "")]
     #[cfg_attr(
         feature = "mtc",
@@ -86,6 +93,7 @@ pub(crate) struct RevokeArgs {
 #[derive(Debug, Args)]
 #[command(group = ArgGroup::new("single").args(["file", "remote"]))]
 #[command(group = ArgGroup::new("network").args(["remote", "server"]).multiple(true))]
+#[command(group = ArgGroup::new("proxied").args(["proxy"]).requires("server"))]
 pub(crate) struct InspectArgs {
     /// Certificate name; omit to list every certificate in the storage directory
     #[arg(long, short = 'n', value_name = "NAME", conflicts_with_all = ["file", "remote"])]
@@ -96,7 +104,8 @@ pub(crate) struct InspectArgs {
     /// Connect to this TLS server and show the certificate it presents (port 443 by default;
     /// write an IPv6 address with a port as `[2001:db8::1]:8443`)
     ///
-    /// The chain is shown even when it is not trusted, together with the reason.
+    /// The chain is shown even when it is not trusted, together with the reason. The connection
+    /// is direct, even with `--proxy`.
     #[arg(long, value_name = "HOST[:PORT]")]
     remote: Option<RemoteAddress>,
     /// With `--file` or `--remote`, fetch the certificate's ARI suggested window (RFC 9773) from
@@ -109,6 +118,8 @@ pub(crate) struct InspectArgs {
     /// connecting to the TLS server of `--remote` and the ACME server of `--server`
     #[arg(long, value_name = "FILE", requires = "network")]
     ca_bundle: Option<PathBuf>,
+    #[command(flatten)]
+    proxy: ProxyArgs,
     #[command(flatten)]
     storage: StorageArgs,
 }
@@ -152,7 +163,7 @@ impl RevokeArgs {
 impl InspectArgs {
     async fn run(self, out: &mut impl Write) -> Result<(), CliError> {
         let now = OffsetDateTime::now_utc();
-        let trust = TrustArgs::new(self.ca_bundle.clone());
+        let trust = TrustArgs::new(self.ca_bundle.clone(), self.proxy.clone());
         if let Some(address) = &self.remote {
             let chain =
                 remote_certificate::fetch_chain(address, trust.anchors()?.verifier()?).await?;
@@ -193,20 +204,34 @@ impl InspectArgs {
                 store.root().display()
             )?;
         }
-        let policy = RenewalPolicy {
-            ari: AriUsage::Ignore,
-            ..RenewalPolicy::default()
-        };
+        // The default policy of `lers cert renew`.
+        let policy = RenewalPolicy::default();
         for name in &names {
             let bundle = load_bundle(&store, name).await?;
-            let decision = policy.decide(bundle.metadata(), None, now, 0);
-            report::certificate(
-                out,
-                name.as_str(),
-                bundle.metadata(),
-                &report::decision(&decision),
-                now,
-            )?;
+            let metadata = bundle.metadata();
+            let state = store.load_renewal_state(name).await;
+            let saved = match &state {
+                // A state saved for an earlier certificate does not apply to this one.
+                Ok(Some(state))
+                    if state.serial_hex.as_deref() == Some(metadata.serial_hex.as_str()) =>
+                {
+                    Some(state)
+                }
+                _ => None,
+            };
+            let window = saved.and_then(|state| state.renewal_info.as_ref());
+            let entropy = saved.map_or(0, |state| state.entropy);
+            let decision = policy.decide(metadata, window, now, entropy);
+            let renewal = report::stored_decision(&decision, saved, now);
+            report::certificate(out, name.as_str(), metadata, &renewal, now)?;
+            match &state {
+                Ok(_) => report::renewal_state(out, saved)?,
+                Err(error) => writeln!(
+                    out,
+                    "  Renewal state  unreadable: {}",
+                    report::error_chain(error)
+                )?,
+            }
             #[cfg(feature = "mtc")]
             mtc_report::bundle(out, &bundle, &store.credentials_path(name))?;
         }
@@ -230,10 +255,7 @@ impl InspectArgs {
             Some(server) => Some(fetch_renewal_info(server, &metadata, trust.transport()?).await),
             None => None,
         };
-        let policy = RenewalPolicy {
-            ari: AriUsage::Prefer,
-            ..RenewalPolicy::default()
-        };
+        let policy = RenewalPolicy::default();
         let window = renewal_info
             .as_ref()
             .and_then(|fetched| fetched.as_ref().ok());
@@ -242,23 +264,7 @@ impl InspectArgs {
         report::certificate(out, label, &metadata, &report::decision(&decision), now)?;
         match renewal_info {
             None => {}
-            Some(Ok(info)) => {
-                let window = info.suggested_window;
-                let validity = if window.end > window.start {
-                    ""
-                } else {
-                    " (invalid: it does not end after it starts)"
-                };
-                writeln!(
-                    out,
-                    "  ARI window     {} to {}{validity}",
-                    report::rfc3339(window.start),
-                    report::rfc3339(window.end)
-                )?;
-                if let Some(url) = &info.explanation_url {
-                    writeln!(out, "  ARI details    {url}")?;
-                }
-            }
+            Some(Ok(info)) => report::renewal_info(out, &info)?,
             Some(Err(reason)) => writeln!(out, "  ARI window     unavailable: {reason}")?,
         }
         #[cfg(feature = "mtc")]

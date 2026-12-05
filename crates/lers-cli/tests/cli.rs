@@ -4,12 +4,16 @@ mod common;
 
 use std::error::Error;
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use lers_crypto::{KeyAlgorithm, PrivateKeyMaterial};
+use lers_proto::RenewalInfo;
 use lers_storage::{
-    AccountId, AccountStore, CertName, CertStore, CertificateBundle, FsStore, StoredAccount,
+    AccountId, AccountStore, CertName, CertStore, CertificateBundle, FsStore, RenewalFailure,
+    RenewalState, RenewalStateStore, StoredAccount,
 };
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::ServerConfig;
@@ -17,6 +21,7 @@ use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use secrecy::SecretString;
 use tempfile::TempDir;
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use tokio_rustls::TlsAcceptor;
 use url::Url;
@@ -109,6 +114,42 @@ async fn save_account(store: &FsStore) -> TestResult {
         .save_account(&AccountId::try_new("default")?, &account)
         .await?;
     Ok(())
+}
+
+/// Starts a proxy on a thread that refuses every request. Returns the proxy's URL and a receiver
+/// of the head of each request it gets.
+fn refusing_proxy() -> Result<(String, mpsc::Receiver<String>), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut buffer = [0; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => head.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            if sender
+                .send(String::from_utf8_lossy(&head).into_owned())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    Ok((url, receiver))
+}
+
+/// Formats a time as `cert inspect` shows it.
+fn rfc3339(at: OffsetDateTime) -> Result<String, Box<dyn Error>> {
+    Ok(at.replace_nanosecond(0)?.format(&Rfc3339)?)
 }
 
 #[test]
@@ -667,6 +708,260 @@ async fn inspect_shows_the_chain_a_tls_server_presents() -> TestResult {
             .contains(&format!("failed to connect to {closed}")),
         "{}",
         run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn commands_send_their_requests_through_the_proxy() -> TestResult {
+    let dir = TempDir::new()?;
+    let password = dir.path().join("proxy-password");
+    fs::write(&password, "s3cret\n")?;
+    let (proxy, requests) = refusing_proxy()?;
+
+    let run = lers(&[
+        "account",
+        "register",
+        "--server",
+        "https://acme.example/directory",
+        "--accept-tos",
+        "--storage",
+        path_str(&dir.path().join("storage"))?,
+        "--proxy",
+        &proxy,
+        "--proxy-user",
+        "lers",
+        "--proxy-password-file",
+        path_str(&password)?,
+    ]);
+
+    assert!(!run.success, "{}", run.stdout);
+    let head = requests
+        .recv_timeout(std::time::Duration::from_secs(10))?
+        .to_ascii_lowercase();
+    assert!(
+        head.starts_with("connect acme.example:443 http/1.1\r\n"),
+        "{head}"
+    );
+    // `lers:s3cret` in base64.
+    assert!(
+        head.contains("\r\nproxy-authorization: basic bgvyczpzm2nyzxq=\r\n"),
+        "{head}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unusable_proxy_settings_are_rejected() -> TestResult {
+    let dir = TempDir::new()?;
+    let storage = path_str(dir.path())?;
+    let register = |proxy: &[&str]| {
+        let mut args = vec![
+            "account",
+            "register",
+            "--server",
+            "https://acme.example/directory",
+            "--storage",
+            storage,
+        ];
+        args.extend_from_slice(proxy);
+        lers(&args)
+    };
+
+    let run = register(&["--proxy", "socks5://proxy.example:1080"]);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("lers::proxy::invalid"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("the scheme must be http or https"),
+        "{}",
+        run.stderr
+    );
+
+    let run = register(&["--proxy", "http://lers:s3cret@proxy.example:3128"]);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("the URL must not contain credentials"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("s3cret"), "{}", run.stderr);
+
+    let run = register(&[
+        "--proxy",
+        "http://proxy.example:3128",
+        "--proxy-user",
+        "lers",
+    ]);
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("--proxy-password-file"),
+        "{}",
+        run.stderr
+    );
+
+    let run = lers(&[
+        "cert",
+        "inspect",
+        "--file",
+        storage,
+        "--proxy",
+        "http://proxy.example:3128",
+    ]);
+    assert!(!run.success);
+    assert!(run.stderr.contains("--server"), "{}", run.stderr);
+    Ok(())
+}
+
+/// The serial number of a stored certificate, which its renewal state names.
+async fn serial(store: &FsStore, name: &CertName) -> Result<String, Box<dyn Error>> {
+    Ok(store
+        .load_certificate(name)
+        .await?
+        .ok_or("the certificate is saved")?
+        .metadata()
+        .serial_hex
+        .clone())
+}
+
+/// The renewal decision in the output of `cert inspect`.
+fn renewal(stdout: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("Renewal "))
+        .map(|line| line.trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn inspect_shows_the_saved_renewal_state() -> TestResult {
+    let dir = TempDir::new()?;
+    let store = FsStore::new(dir.path());
+    let storage = path_str(dir.path())?;
+    save_certificate(
+        &store,
+        "web",
+        &["web.example"],
+        Duration::days(10),
+        Duration::days(90),
+    )
+    .await?;
+    let name = CertName::try_new("web")?;
+
+    let run = lers(&["cert", "inspect", "-n", "web", "--storage", storage]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.contains("  ARI window     none saved\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        renewal(&run.stdout).ends_with("(local threshold)"),
+        "{}",
+        run.stdout
+    );
+
+    // The window that `cert renew` saved decides; with no randomness, at its start.
+    let now = OffsetDateTime::now_utc();
+    let (start, end) = (now + Duration::days(20), now + Duration::days(22));
+    let renewal_info: RenewalInfo = toml::from_str(&format!(
+        "explanationURL = \"https://ca.example/ari-incident\"\n\
+         [suggestedWindow]\nstart = \"{}\"\nend = \"{}\"\n",
+        rfc3339(start)?,
+        rfc3339(end)?
+    ))?;
+    let next_fetch = now + Duration::hours(6);
+    let failed_at = now - Duration::hours(1);
+    let mut state = RenewalState::default();
+    state.serial_hex = Some(serial(&store, &name).await?);
+    state.renewal_info = Some(renewal_info);
+    state.next_renewal_info_fetch = Some(next_fetch);
+    state.renewal_info_failures = 1;
+    state.last_failure = Some(RenewalFailure::new(
+        failed_at,
+        "the CA refused the order".to_owned(),
+    ));
+    store.save_renewal_state(&name, &state).await?;
+
+    let run = lers(&["cert", "inspect", "-n", "web", "--storage", storage]);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        renewal(&run.stdout),
+        format!(
+            "renew after {} (CA's ARI suggested window)",
+            rfc3339(start)?
+        ),
+        "{}",
+        run.stdout
+    );
+    for line in [
+        format!(
+            "  ARI window     {} to {}\n",
+            rfc3339(start)?,
+            rfc3339(end)?
+        ),
+        "  ARI details    https://ca.example/ari-incident\n".to_owned(),
+        format!(
+            "  ARI next fetch {} (after 1 failed fetch)\n",
+            rfc3339(next_fetch)?
+        ),
+        format!(
+            "  Last failure   {}: the CA refused the order\n",
+            rfc3339(failed_at)?
+        ),
+    ] {
+        assert!(run.stdout.contains(&line), "{line}{}", run.stdout);
+    }
+
+    // A state saved for an earlier certificate does not apply.
+    state.serial_hex = Some("01".to_owned());
+    store.save_renewal_state(&name, &state).await?;
+    let run = lers(&["cert", "inspect", "-n", "web", "--storage", storage]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(
+        run.stdout.contains("  ARI window     none saved\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("Last failure"), "{}", run.stdout);
+    Ok(())
+}
+
+#[tokio::test]
+async fn inspect_shows_that_failures_delay_a_due_renewal() -> TestResult {
+    let dir = TempDir::new()?;
+    let store = FsStore::new(dir.path());
+    let storage = path_str(dir.path())?;
+    save_certificate(
+        &store,
+        "stale",
+        &["stale.example"],
+        Duration::days(85),
+        Duration::days(90),
+    )
+    .await?;
+    let name = CertName::try_new("stale")?;
+    let retry_at = OffsetDateTime::now_utc() + Duration::hours(2);
+    let mut state = RenewalState::default();
+    state.serial_hex = Some(serial(&store, &name).await?);
+    state.failures = 2;
+    state.retry_at = Some(retry_at);
+    store.save_renewal_state(&name, &state).await?;
+
+    let run = lers(&["cert", "inspect", "-n", "stale", "--storage", storage]);
+
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(
+        renewal(&run.stdout),
+        format!(
+            "due; next attempt after {} (2 failed attempts)",
+            rfc3339(retry_at)?
+        ),
+        "{}",
+        run.stdout
     );
     Ok(())
 }

@@ -63,7 +63,7 @@ impl IssueArgs {
             return Err(CliError::CertificateExists { name });
         }
         let account = self.account.load(&store).await?;
-        let method = self.challenge.method()?;
+        let method = self.challenge.method(&self.trust.provider_options()?)?;
         tracing::info!(certificate = %name, "issuing with {method}");
 
         let (mut challenge, solvers) = ChallengeSetup::new(method);

@@ -10,8 +10,8 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// Implementations must be idempotent: the state may have been written only partially, and it may
 /// be cleaned up only after `present` has failed.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` 没有实现 `lers_solver::Cleanup` / `{Self}` is not a challenge cleanup action",
-    note = "实现 `Debug` 与消费自身的幂等 `cleanup(self)` / implement `Debug` and an idempotent `cleanup(self)`"
+    message = "`{Self}` is not a challenge cleanup action",
+    note = "implement `Debug` and an idempotent `cleanup(self)` that consumes the action"
 )]
 pub trait Cleanup: Debug + Send + 'static {
     /// Runs the cleanup.

@@ -92,5 +92,14 @@ required-features = ["provider-dnspod"]
 name = "route53"
 required-features = ["provider-route53"]
 
+[[test]]
+name = "proxy"
+required-features = [
+  "provider-cloudflare",
+  "provider-alidns",
+  "provider-dnspod",
+  "provider-route53",
+]
+
 [lints]
 workspace = true

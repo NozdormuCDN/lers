@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use http::{Method, StatusCode};
 use lers_dns::{
-    DnsError, DnsProvider, DnspodDnsConfig, DnspodDnsProvider, ProviderConfig, ProviderRegistry,
+    DnsError, DnsProvider, DnspodDnsConfig, DnspodDnsProvider, ProviderConfig, ProviderOptions,
+    ProviderRegistry,
 };
 use lers_proto::Fqdn;
 use serde_json::{Value, json};
@@ -379,7 +380,7 @@ fn the_registry_builds_the_provider_from_toml() -> TestResult {
          endpoint = \"dnspod.intl.tencentcloudapi.com\"\nttl = 120\npropagation_timeout_secs = 300"
     ))?;
 
-    let provider = registry.build("dnspod", &config)?;
+    let provider = registry.build("dnspod", &config, &ProviderOptions::default())?;
 
     assert_eq!(provider.name(), "dnspod");
     let propagation = provider.propagation();
@@ -417,7 +418,7 @@ fn unusable_settings_are_rejected() -> TestResult {
     ] {
         let config: ProviderConfig = toml::from_str(&settings)?;
         let error = registry
-            .build("dnspod", &config)
+            .build("dnspod", &config, &ProviderOptions::default())
             .expect_err("the settings are invalid");
         assert!(
             matches!(error, DnsError::InvalidConfig { .. }),

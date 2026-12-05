@@ -11,6 +11,7 @@ use rustls_platform_verifier::Verifier;
 
 use crate::http_error::HttpError;
 use crate::http_transport::HttpTransport;
+use crate::proxy::Proxy;
 
 /// Upper bound on response bodies. Certificate chains and DNS API responses are usually a few
 /// KB.
@@ -52,6 +53,8 @@ pub struct TransportOptions {
     pub timeout: Duration,
     /// `User-Agent` header value (RFC 8555 §6.1 requires clients to send one).
     pub user_agent: String,
+    /// Proxy that every request goes through; without one, the transport connects directly.
+    pub proxy: Option<Proxy>,
 }
 
 impl Default for TransportOptions {
@@ -60,14 +63,16 @@ impl Default for TransportOptions {
             trust_anchors: TrustAnchors::default(),
             timeout: Duration::from_secs(30),
             user_agent: concat!("lers/", env!("CARGO_PKG_VERSION")).to_owned(),
+            proxy: None,
         }
     }
 }
 
 /// Default transport built on reqwest + rustls, explicitly bound to the aws-lc-rs provider.
 ///
-/// It connects directly: reqwest's automatic use of proxy settings from environment variables
-/// such as `HTTPS_PROXY` is turned off, because lers reads no environment variables.
+/// It connects directly unless [`TransportOptions::proxy`] names a proxy: reqwest's automatic use
+/// of proxy settings from environment variables such as `HTTPS_PROXY` is turned off, because lers
+/// reads no environment variables.
 #[derive(Clone, Debug)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
@@ -89,8 +94,14 @@ impl ReqwestTransport {
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let client = reqwest::Client::builder()
-            .no_proxy()
+        // `no_proxy` also turns off the proxy settings from environment variables, and so does
+        // `proxy`.
+        let builder = reqwest::Client::builder().no_proxy();
+        let builder = match &options.proxy {
+            Some(proxy) => builder.proxy(proxy.to_reqwest().map_err(transport_error)?),
+            None => builder,
+        };
+        let client = builder
             .tls_backend_preconfigured(tls)
             .user_agent(options.user_agent.as_str())
             .timeout(options.timeout)

@@ -378,6 +378,21 @@ pub(crate) enum CliError {
     #[diagnostic(code(lers::http))]
     Http(#[from] HttpError),
 
+    /// The proxy setting cannot be used.
+    #[error("invalid proxy setting: {reason}")]
+    #[diagnostic(
+        code(lers::proxy::invalid),
+        help(
+            "give an http:// or https:// URL such as http://proxy.example:3128, and the user name \
+             and password file apart from it: `--proxy-user` and `--proxy-password-file`, or \
+             `username` and `password_file` in `[daemon.proxy]`"
+        )
+    )]
+    InvalidProxy {
+        /// What is wrong with the setting.
+        reason: &'static str,
+    },
+
     /// Another process is changing the storage directory.
     #[error("storage directory `{}` is in use by another lers process", .path.display())]
     #[diagnostic(

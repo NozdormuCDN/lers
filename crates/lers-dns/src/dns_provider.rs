@@ -11,10 +11,10 @@ use crate::propagation::Propagation;
 /// Credentials must be injected explicitly through the implementor's own `Config` struct; reading
 /// environment variables inside the library is not allowed.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` 没有实现 `lers_dns::DnsProvider` / `{Self}` is not a lers DNS-01 provider",
-    label = "这里需要一个 DNS-01 提供商 / a DNS-01 provider is required here",
-    note = "实现 `name`、`present` 与 `cleanup`，凭据通过显式 Config 注入 / implement `name`, `present` and `cleanup`, injecting credentials through an explicit config struct",
-    note = "如需按名称动态构造，再实现 `ConfigurableProvider` 并注册到 `ProviderRegistry` / implement `ConfigurableProvider` to build it by name from `ProviderRegistry`"
+    message = "`{Self}` is not a lers DNS-01 provider",
+    label = "a DNS-01 provider is required here",
+    note = "implement `name`, `present` and `cleanup`, and take credentials through an explicit config struct",
+    note = "implement `ConfigurableProvider` too, so that a `ProviderRegistry` can build it by name"
 )]
 pub trait DnsProvider: Send + Sync {
     /// Returns the provider kind name, used in logs and error messages.

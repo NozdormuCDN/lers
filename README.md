@@ -18,7 +18,9 @@ the standalone servers in `lers-solver`. In the CLI, `cert issue` obtains a cert
 the built-in HTTP-01 server, a webroot, the built-in TLS-ALPN-01 listener or a DNS provider and
 saves it to the storage directory, `cert renew` renews the stored certificates that are due, and
 `cert inspect --remote` shows the certificate a TLS server presents; with `--server`, `cert inspect`
-also shows the CA's ARI window for that certificate or for a PEM file. `account update` replaces an
+also shows the CA's ARI window for that certificate or for a PEM file. For stored certificates,
+`cert inspect` shows the ARI window, the next fetch and the last failure that renewal saved, and
+decides with them. `account update` replaces an
 account's contact emails, and `account key-rollover` replaces its key: the new key is saved before
 the CA is asked to switch, and the next command that uses the account keeps whichever key the CA
 accepts, so a lost answer cannot lock the account out. `lers daemon` runs the `Renewer`
@@ -28,7 +30,9 @@ key-rollover`, shares one connection to each CA between the tenants that use it,
 certificates, renews due ones through shared challenge servers, publishes them to `CertWatch` and
 runs their deploy hooks. The commands that change the storage directory and each round of the
 daemon hold a lock on it, so a command fails instead of changing the directory during a round,
-and can simply be run again.
+and can simply be run again. Behind an HTTP proxy, `--proxy` (with `--proxy-user` and
+`--proxy-password-file`) or `[daemon.proxy]` sends the requests to the CA and to the DNS provider
+APIs through it.
 
 ## Workspace
 
@@ -91,7 +95,9 @@ the provider has published the record.
   them, so only a caller that trusts the configuration resolves them.
 - Library crates never read environment variables; all configuration is passed in explicitly.
   Clippy's `disallowed-methods` enforces this, and `ReqwestTransport` turns off reqwest's
-  automatic use of proxy settings such as `HTTPS_PROXY`.
+  automatic use of proxy settings such as `HTTPS_PROXY`: it goes through a proxy only when
+  `TransportOptions::proxy` names one. The proxy's password is a `SecretString`, and the CLI
+  reads it only from a file.
 - `unsafe_code` is forbidden workspace-wide. `FsStore` creates private key files with mode
   `0o600` from the start, so there is no window in which they are readable by others.
 - Library crates use `thiserror`; only the CLI uses `miette`.

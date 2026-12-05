@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use lers_dns::{DynDnsProvider, ProviderConfig, ProviderRegistry};
+use lers_dns::{DynDnsProvider, ProviderConfig, ProviderOptions, ProviderRegistry};
 use lers_proto::{ChallengeType, SubjectId};
 use zeroize::Zeroizing;
 
@@ -114,8 +114,8 @@ impl ChallengeArgs {
     }
 
     /// Builds the challenge method: checks that the webroot exists, or builds the DNS provider
-    /// from its configuration file and the zone locator.
-    pub(crate) fn method(&self) -> Result<ChallengeMethod, CliError> {
+    /// from its configuration file and `options`, and the zone locator.
+    pub(crate) fn method(&self, options: &ProviderOptions) -> Result<ChallengeMethod, CliError> {
         Ok(match self.challenge {
             ChallengeKind::Http01 => match &self.webroot {
                 // Checked here rather than when the first challenge is written, which is after
@@ -140,7 +140,7 @@ impl ChallengeArgs {
                             challenge: ChallengeType::Dns01,
                         })?;
                 ChallengeMethod::Dns {
-                    provider: dns_provider(kind, self.dns_config.as_deref())?,
+                    provider: dns_provider(kind, self.dns_config.as_deref(), options)?,
                     zone_locator: challenge_setup::zone_locator(&self.dns_resolvers)?,
                     check_propagation: !self.dns_skip_propagation_check,
                 }
@@ -150,12 +150,17 @@ impl ChallengeArgs {
 }
 
 /// Builds a DNS provider from its configuration file, or from an empty configuration.
-fn dns_provider(kind: &str, config: Option<&Path>) -> Result<DynDnsProvider, CliError> {
+fn dns_provider(
+    kind: &str,
+    config: Option<&Path>,
+    options: &ProviderOptions,
+) -> Result<DynDnsProvider, CliError> {
     let config = match config {
         Some(path) => read_provider_config(path)?,
         None => ProviderConfig::default(),
     };
-    lers_config::build_dns_provider(&ProviderRegistry::with_builtin_providers(), kind, config)
+    let registry = ProviderRegistry::with_builtin_providers();
+    lers_config::build_dns_provider(&registry, kind, config, options)
         .map_err(|source| CliError::dns_provider(kind.to_owned(), source))
 }
 

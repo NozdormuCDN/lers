@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use http::{Method, StatusCode};
 use lers_dns::{
-    DnsError, DnsProvider, ProviderConfig, ProviderRegistry, Route53DnsConfig, Route53DnsProvider,
+    DnsError, DnsProvider, ProviderConfig, ProviderOptions, ProviderRegistry, Route53DnsConfig,
+    Route53DnsProvider,
 };
 use roxmltree::{Document, Node};
 use tokio::time::Instant;
@@ -713,7 +714,7 @@ fn the_registry_builds_the_provider_from_toml() -> TestResult {
          propagation_timeout_secs = 300"
     ))?;
 
-    let provider = registry.build("route53", &config)?;
+    let provider = registry.build("route53", &config, &ProviderOptions::default())?;
 
     assert_eq!(provider.name(), "route53");
     let propagation = provider.propagation();
@@ -760,7 +761,7 @@ fn unusable_settings_are_rejected() -> TestResult {
     ] {
         let config: ProviderConfig = toml::from_str(&settings)?;
         let error = registry
-            .build("route53", &config)
+            .build("route53", &config, &ProviderOptions::default())
             .expect_err("the settings are invalid");
         assert!(
             matches!(error, DnsError::InvalidConfig { .. }),
