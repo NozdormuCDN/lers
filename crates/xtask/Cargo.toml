@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+description = "Development checks for the lers workspace, run as `cargo xtask <task>`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Never published, whatever the workspace default becomes.
+publish = false
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true

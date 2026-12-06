@@ -1,12 +1,13 @@
 # Continuous integration. Each job runs exactly the commands listed under "Development gates" in
-# README.md, so every check can be reproduced locally.
+# README.md, so every check can be reproduced locally. The commands are `cargo xtask` tasks
+# (crates/xtask), which echo each cargo and docker command they run.
 #
 # Supply chain:
 # - actions are pinned to full commit SHAs copied from their official repositories; the release
 #   tag is noted next to each SHA;
 # - the Rust toolchain comes from rust-toolchain.toml (`rustup toolchain install` with no
 #   arguments installs the active toolchain and its listed components);
-# - cargo-deny is pinned to an exact version;
+# - cargo-nextest and cargo-deny are pinned to exact versions;
 # - the Pebble images are pinned by digest in docker-compose.pebble.yml.
 #
 # There is deliberately no `concurrency` group: every pushed head gets its own complete run.
@@ -32,7 +33,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
         run: rustup toolchain install
-      - run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo xtask fmt --check
 
   clippy:
     name: clippy
@@ -42,24 +44,13 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
       - name: Workspace, all features
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: lers-dns feature combinations
-        run: |
-          cargo clippy -p lers-dns --all-targets --no-default-features -- -D warnings
-          cargo clippy -p lers-dns --all-targets --no-default-features --features provider-memory -- -D warnings
-          cargo clippy -p lers-dns --all-targets --no-default-features --features provider-exec -- -D warnings
-          cargo clippy -p lers-dns --all-targets --no-default-features --features provider-cloudflare -- -D warnings
-          cargo clippy -p lers-dns --all-targets --no-default-features --features provider-alidns -- -D warnings
-          cargo clippy -p lers-dns --all-targets --no-default-features --features provider-dnspod -- -D warnings
-          cargo clippy -p lers-dns --all-targets --no-default-features --features provider-route53 -- -D warnings
-      - name: Without the ml-dsa and mtc features
-        run: |
-          cargo clippy -p lers-crypto --all-targets -- -D warnings
-          cargo clippy -p lers-cli --all-targets -- -D warnings
-          cargo clippy -p lers-proto --all-targets -- -D warnings
-          cargo clippy -p lers-core --all-targets -- -D warnings
-          cargo clippy -p lers-storage --all-targets -- -D warnings
+        run: cargo xtask lint
+      - name: Feature combinations of each package, and the lers-dns tests with each provider alone
+        run: cargo xtask check-features
 
   test:
     name: test (${{ matrix.os }})
@@ -73,25 +64,24 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Tests
-        run: cargo test --workspace --all-features
-      - name: CLI smoke tests
-        run: |
-          cargo run --bin lers -- --help
-          cargo run --bin lers -- daemon --help
-          cargo run --bin lers -- daemon --check -c examples/lers.example.toml
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Tests, doctests and CLI smoke tests
+        run: cargo xtask test --profile ci
 
   docs:
     name: rustdoc
     runs-on: ubuntu-latest
     env:
+      # `cargo xtask doc` sets this too.
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo doc --workspace --no-deps --all-features
+      - run: cargo xtask doc
 
   deny:
     name: cargo-deny
@@ -100,10 +90,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny@0.20.2
-      - run: cargo deny check
+      - run: cargo xtask deny
 
   pebble:
     name: Pebble end-to-end
@@ -113,29 +104,14 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Start Pebble
-        run: docker compose -f docker-compose.pebble.yml up -d
-      - name: Wait for the ACME directory
-        run: |
-          for _ in $(seq 1 60); do
-            if curl --silent --fail --insecure https://localhost:14000/dir > /dev/null; then
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Pebble did not serve its directory within 60 seconds" >&2
-          exit 1
-      - name: Copy the minica root out of the container
-        run: |
-          mkdir -p crates/lers-core/tests/fixtures
-          docker compose -f docker-compose.pebble.yml cp \
-            pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
-          test -s crates/lers-core/tests/fixtures/pebble.minica.pem
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
       - name: End-to-end tests
-        run: cargo test -p lers-core -p lers-cli --features lers-cli/ml-dsa --test pebble -- --ignored
-      - name: Pebble logs
-        if: failure()
-        run: docker compose -f docker-compose.pebble.yml logs
+        # Starts Pebble, waits up to 60 seconds for its directory, copies the minica root out of
+        # the container, runs the tests, prints Pebble's logs if anything fails and stops Pebble.
+        run: cargo xtask pebble --profile ci
       - name: Stop Pebble
+        # xtask stops Pebble itself; this step also covers a cancelled run.
         if: always()
         run: docker compose -f docker-compose.pebble.yml down
