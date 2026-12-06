@@ -1,4 +1,7 @@
 //! Errors of the calls to a cloud DNS API, sorted by what they mean for the caller.
+//!
+//! The types are `pub` only because the vendor traits of the `cloud_vendor` module use them; the
+//! crate does not export them.
 
 use lers_http::HttpError;
 
@@ -10,7 +13,7 @@ const MAX_MESSAGE_CHARS: usize = 512;
 /// What a failed API call means for the code that made it, whatever the vendor's own error codes
 /// are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VendorErrorKind {
+pub enum VendorErrorKind {
     /// The credentials are wrong or expired, or lack a permission.
     Unauthorized,
     /// The record or zone that the call names does not exist. Deleting a record that is gone
@@ -47,7 +50,7 @@ impl VendorErrorKind {
 
 /// Error of one API call, before it is reported as a [`DnsError`].
 #[derive(Debug)]
-pub(crate) enum VendorError {
+pub enum VendorError {
     /// The request could not be sent or the response could not be received.
     Transport(HttpError),
     /// The provider answered with an error.
@@ -97,6 +100,15 @@ impl VendorError {
             status,
             reason: shorten(reason),
         }
+    }
+
+    /// Creates an error of the provider `provider` that `message` describes, for a failure that
+    /// is neither the API's nor the transport's.
+    pub(crate) fn provider(provider: &str, message: impl Into<String>) -> Self {
+        Self::Dns(DnsError::Provider {
+            provider: provider.to_owned(),
+            message: message.into(),
+        })
     }
 
     /// Returns what the error means. A failed or timed-out connection is transient, and so is a

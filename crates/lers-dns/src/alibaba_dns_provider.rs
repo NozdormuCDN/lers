@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fmt::{self, Debug, Formatter};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -14,16 +13,13 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use time::OffsetDateTime;
 
 use crate::acs3_signer;
-use crate::cloud_api::{self, Backoff, query_string, send};
-use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
+use crate::cloud_api::{self, query_string, sensitive_header};
+use crate::cloud_settings::{self, check_header_value, check_host_name, check_not_empty};
+use crate::cloud_vendor::{self, CloudVendor, ConfigurableVendor, ZoneMatch};
 use crate::config_error::ConfigError;
-use crate::crud_provider::{CrudProvider, CrudVendor, TxtRecord};
-use crate::dns_error::DnsError;
+use crate::crud_provider::{self, CrudProvider, CrudVendor, TxtRecord};
 use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
-use crate::provider_delegation::delegate_dns_provider;
-use crate::provider_options::ProviderOptions;
-use crate::provider_registry::ConfigurableProvider;
 use crate::record_name_style::RecordNameStyle;
 use crate::request_signing::{CanonicalRequest, EMPTY_BODY_SHA256, hex};
 use crate::vendor_error::{VendorError, VendorErrorKind};
@@ -34,10 +30,6 @@ const KIND: &str = "alidns";
 const DEFAULT_ENDPOINT: &str = "alidns.aliyuncs.com";
 /// Version of the Alibaba Cloud DNS API.
 const API_VERSION: &str = "2015-01-09";
-/// Default TTL of the TXT records, in seconds.
-const DEFAULT_TTL: u32 = 600;
-/// Default timeout for a single API request, in seconds.
-const DEFAULT_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(30).unwrap();
 /// Records requested per page when listing; the largest page size the API documents.
 const PAGE_SIZE: u32 = 100;
 /// Pages listed at most; more TXT records than this on one name are not expected.
@@ -69,7 +61,7 @@ pub struct AlibabaDnsConfig {
     #[serde(default = "default_ttl")]
     pub ttl: u32,
     /// Timeout for a single API request, in seconds.
-    #[serde(default = "default_timeout_secs")]
+    #[serde(default = "cloud_settings::default_timeout_secs")]
     pub timeout_secs: NonZeroU64,
     /// Maximum time, in seconds, to wait until every authoritative name server of the zone serves
     /// the record: the provider's [`Propagation::timeout`](crate::Propagation::timeout); 120 if
@@ -82,12 +74,9 @@ fn default_endpoint() -> String {
     DEFAULT_ENDPOINT.to_owned()
 }
 
+/// Default TTL of the TXT records, in seconds.
 fn default_ttl() -> u32 {
-    DEFAULT_TTL
-}
-
-fn default_timeout_secs() -> NonZeroU64 {
-    DEFAULT_TIMEOUT_SECS
+    600
 }
 
 /// Provider that publishes TXT records through the API of Alibaba Cloud DNS (Alidns).
@@ -96,64 +85,59 @@ fn default_timeout_secs() -> NonZeroU64 {
 /// a TXT record of its own, so a name can hold several values at once, and cleanup deletes only
 /// the record that holds its value. The zone is the domain in the account whose name is the
 /// longest suffix of the record name.
-pub struct AlibabaDnsProvider<T: HttpTransport = ReqwestTransport> {
-    engine: CrudProvider<Alidns<T>>,
-}
+///
+/// `new` builds the provider from a [`AlibabaDnsConfig`]; `with_transport` does too, with
+/// another [`HttpTransport`].
+pub type AlibabaDnsProvider<T = ReqwestTransport> = CrudProvider<Alidns<T>>;
 
 /// The requests of the Alibaba Cloud DNS API.
-struct Alidns<T> {
+pub struct Alidns<T> {
     config: AlibabaDnsConfig,
     transport: T,
 }
 
-impl AlibabaDnsProvider {
-    /// Creates a provider that connects with a [`ReqwestTransport`], through the proxy of
-    /// `options` if it names one.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request, and
-    /// [`DnsError::Transport`] if the transport cannot be set up.
-    pub fn new(config: AlibabaDnsConfig, options: &ProviderOptions) -> Result<Self, DnsError> {
-        let timeout = Duration::from_secs(config.timeout_secs.get());
-        let transport = cloud_api::default_transport(KIND, timeout, options)?;
-        Self::with_transport(config, transport)
-    }
-}
+impl<T: HttpTransport> ConfigurableVendor for Alidns<T> {
+    const DESCRIPTION: &'static str =
+        "Alibaba Cloud DNS (Alidns): manages TXT records through the API with an AccessKey";
+    const ALIASES: &'static [&'static str] = &["aliyun"];
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required(
+            "access_key_id",
+            "AccessKey ID of a RAM user or role with the AliyunDNSFullAccess policy",
+        )
+        .secret(),
+        FieldSpec::required(
+            "access_key_secret",
+            "AccessKey secret that belongs to access_key_id",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "security_token",
+            "Security token of temporary credentials from Security Token Service (STS)",
+        )
+        .secret(),
+        FieldSpec::optional("endpoint", "Host name of the API").with_default(DEFAULT_ENDPOINT),
+        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("600"),
+        cloud_settings::TIMEOUT_SECS,
+        crud_provider::PROPAGATION_TIMEOUT_SECS,
+    ];
+    type Config = AlibabaDnsConfig;
+    type Transport = T;
 
-impl<T: HttpTransport> AlibabaDnsProvider<T> {
-    /// Creates a provider that sends its requests through `transport`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request.
-    pub fn with_transport(config: AlibabaDnsConfig, transport: T) -> Result<Self, DnsError> {
-        if !is_header_token(config.access_key_id.expose_secret()) {
-            return Err(invalid_config(
-                "access_key_id",
-                "must be visible ASCII characters without spaces",
-            ));
-        }
-        if config.access_key_secret.expose_secret().is_empty() {
-            return Err(invalid_config("access_key_secret", "must not be empty"));
-        }
-        if let Some(token) = &config.security_token
-            && !is_header_token(token.expose_secret())
-        {
-            return Err(invalid_config(
-                "security_token",
-                "must be visible ASCII characters without spaces",
-            ));
-        }
-        if !is_host_name(&config.endpoint) {
-            return Err(invalid_config(
-                "endpoint",
-                "must be a host name such as `alidns.aliyuncs.com`",
-            ));
-        }
-        Ok(Self {
-            engine: CrudProvider::new(Alidns { config, transport }),
-        })
+    fn new(config: AlibabaDnsConfig, transport: T) -> Result<Self, ConfigError> {
+        check_header_value("access_key_id", Some(&config.access_key_id))?;
+        check_not_empty("access_key_secret", &config.access_key_secret)?;
+        check_header_value("security_token", config.security_token.as_ref())?;
+        check_host_name("endpoint", &config.endpoint, DEFAULT_ENDPOINT)?;
+        Ok(Self { config, transport })
+    }
+
+    fn config(&self) -> &AlibabaDnsConfig {
+        &self.config
+    }
+
+    fn request_timeout(config: &AlibabaDnsConfig) -> Duration {
+        Duration::from_secs(config.timeout_secs.get())
     }
 }
 
@@ -274,80 +258,20 @@ impl<T: HttpTransport> Alidns<T> {
         let mut pairs = params.to_vec();
         pairs.push(("Lang", "en"));
         let query = query_string(&pairs);
-        let mut backoff = Backoff::default();
-        loop {
-            let request = signed_request(
-                &self.config,
-                action,
-                &query,
-                OffsetDateTime::now_utc(),
-                &nonce()?,
-            )?;
-            match send(&self.transport, request)
-                .await
-                .and_then(|response| parse_response(&response))
-            {
-                Err(error) => {
-                    backoff
-                        .retry_after(error, VendorError::is_retryable)
-                        .await?;
-                }
-                result => return result,
-            }
-        }
-    }
-}
-
-impl<T: HttpTransport> Debug for AlibabaDnsProvider<T> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AlibabaDnsProvider")
-            .field("config", &self.engine.vendor().config)
-            .finish_non_exhaustive()
-    }
-}
-
-delegate_dns_provider!(AlibabaDnsProvider);
-
-impl ConfigurableProvider for AlibabaDnsProvider {
-    const KIND: &'static str = KIND;
-    const DESCRIPTION: &'static str =
-        "Alibaba Cloud DNS (Alidns): manages TXT records through the API with an AccessKey";
-    const ALIASES: &'static [&'static str] = &["aliyun"];
-    const FIELDS: &'static [FieldSpec] = &[
-        FieldSpec::required(
-            "access_key_id",
-            "AccessKey ID of a RAM user or role with the AliyunDNSFullAccess policy",
+        cloud_api::call(
+            &self.transport,
+            || {
+                signed_request(
+                    &self.config,
+                    action,
+                    &query,
+                    OffsetDateTime::now_utc(),
+                    &nonce()?,
+                )
+            },
+            parse_response,
         )
-        .secret(),
-        FieldSpec::required(
-            "access_key_secret",
-            "AccessKey secret that belongs to access_key_id",
-        )
-        .secret(),
-        FieldSpec::optional(
-            "security_token",
-            "Security token of temporary credentials from Security Token Service (STS)",
-        )
-        .secret(),
-        FieldSpec::optional("endpoint", "Host name of the API").with_default(DEFAULT_ENDPOINT),
-        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("600"),
-        FieldSpec::optional(
-            "timeout_secs",
-            "Timeout for a single API request, in seconds",
-        )
-        .with_default("30"),
-        FieldSpec::optional(
-            "propagation_timeout_secs",
-            "Maximum time, in seconds, to wait until every authoritative name server of the \
-             zone serves the record",
-        )
-        .with_default("120"),
-    ];
-    type Config = AlibabaDnsConfig;
-
-    fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
-        Self::new(config, options)
+        .await
     }
 }
 
@@ -380,13 +304,11 @@ fn signed_request(
         headers.insert("x-acs-security-token", token.expose_secret());
     }
     let canonical = CanonicalRequest::new(&Method::POST, "/", query, &headers, EMPTY_BODY_SHA256);
-    let mut authorization = HeaderValue::from_str(&acs3_signer::authorization(
+    let authorization = sensitive_header(&acs3_signer::authorization(
         config.access_key_id.expose_secret(),
         config.access_key_secret.expose_secret(),
         &canonical,
-    ))
-    .map_err(http::Error::from)?;
-    authorization.set_sensitive(true);
+    ))?;
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(format!("https://{}/?{query}", config.endpoint))
@@ -404,12 +326,8 @@ fn signed_request(
 /// Returns a random nonce for `x-acs-signature-nonce`.
 fn nonce() -> Result<String, VendorError> {
     let mut bytes = [0; 16];
-    rand::fill(&mut bytes).map_err(|_| {
-        VendorError::Dns(DnsError::Provider {
-            provider: KIND.to_owned(),
-            message: "cannot generate a request nonce".to_owned(),
-        })
-    })?;
+    rand::fill(&mut bytes)
+        .map_err(|_| VendorError::provider(KIND, "cannot generate a request nonce"))?;
     Ok(hex(&bytes))
 }
 
@@ -511,29 +429,6 @@ fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R
     }
 }
 
-/// Whether `value` can be the value of a header without changes.
-fn is_header_token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-/// Whether `value` is a host name.
-fn is_host_name(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-}
-
-fn invalid_config(key: &str, message: &str) -> DnsError {
-    DnsError::InvalidConfig {
-        kind: KIND.to_owned(),
-        source: Box::new(ConfigError::Invalid {
-            key: key.to_owned(),
-            message: message.to_owned(),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,8 +439,8 @@ mod tests {
             access_key_secret: SecretString::from("YourAccessKeySecret"),
             security_token: security_token.map(SecretString::from),
             endpoint: default_endpoint(),
-            ttl: DEFAULT_TTL,
-            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            ttl: default_ttl(),
+            timeout_secs: cloud_settings::default_timeout_secs(),
             propagation_timeout_secs: None,
         }
     }

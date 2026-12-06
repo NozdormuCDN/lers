@@ -25,15 +25,15 @@ provider-exec = ["tokio/process", "tokio/time"]
 # Cloudflare: API v4 with an API token.
 provider-cloudflare = [
   "_engine-crud",
+  "_json",
   "_signer-bearer",
   "_url-encoding",
   "_url-path",
-  "dep:serde_json",
 ]
 # Alibaba Cloud DNS (Alidns): OpenAPI with an AccessKey and the ACS3-HMAC-SHA256 signature.
 provider-alidns = ["_engine-crud", "_signer-acs3", "_url-encoding", "dep:serde_json", "dep:time"]
 # DNSPod (Tencent Cloud): API 3.0 with a SecretId and SecretKey and the TC3-HMAC-SHA256 signature.
-provider-dnspod = ["_engine-crud", "_signer-tc3", "dep:serde_json", "dep:time"]
+provider-dnspod = ["_engine-crud", "_json", "_signer-tc3", "dep:time"]
 # Amazon Route 53: the Route 53 API with an AWS access key and Signature Version 4.
 provider-route53 = [
   "_engine-rrset",
@@ -49,13 +49,14 @@ provider-route53 = [
 #
 # HTTP transport, retries and errors of the providers that call a cloud API.
 _cloud-api = ["dep:http", "dep:lers-http", "dep:tracing", "tokio/time"]
-# What both record engines share: the vendor trait, the zone cache and the delegation to an
-# engine.
+# What both record engines share: the vendor traits and the zone cache.
 _engine = ["_cloud-api"]
 # The engine of providers whose API creates and deletes one TXT record per value.
 _engine-crud = ["_engine"]
 # The engine of providers whose API replaces the whole TXT record set of a name.
 _engine-rrset = ["_engine", "tokio/sync"]
+# JSON request bodies.
+_json = ["_cloud-api", "dep:serde_json"]
 # Percent-encoding and canonical query strings.
 _url-encoding = ["_cloud-api"]
 # Checks for identifiers that go into a URL path.
@@ -115,6 +116,11 @@ required-features = ["provider-dnspod"]
 [[test]]
 name = "route53"
 required-features = ["provider-route53"]
+
+# Every cloud provider in the registry, whichever are compiled in.
+[[test]]
+name = "proxy"
+required-features = ["_cloud-api"]
 
 [lints]
 workspace = true

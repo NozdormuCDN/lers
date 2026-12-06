@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use http::{Request, Response};
+use http::{HeaderValue, Request, Response};
 use lers_http::{HttpTransport, ReqwestTransport, TransportOptions};
 use lers_proto::{Dns01TxtValue, Fqdn};
 use tokio::time;
@@ -34,22 +34,54 @@ pub(crate) fn default_transport(
     })
 }
 
-/// Sends a request.
-pub(crate) async fn send(
+/// Sends the request that `request` builds through `transport`, and returns what `parse` makes
+/// of the response.
+///
+/// A call that fails with a transient error or a rate limit is made again, up to
+/// [`MAX_ATTEMPTS`] times in all, after a [`Backoff`] wait. `request` builds the request again for
+/// each attempt, so that a signed request gets a fresh timestamp.
+pub(crate) async fn call<R>(
     transport: &impl HttpTransport,
-    request: Request<Vec<u8>>,
-) -> Result<Response<Vec<u8>>, VendorError> {
-    transport
-        .send(request)
-        .await
-        .map_err(VendorError::Transport)
+    request: impl Fn() -> Result<Request<Vec<u8>>, VendorError>,
+    parse: impl Fn(&Response<Vec<u8>>) -> Result<R, VendorError>,
+) -> Result<R, VendorError> {
+    let mut backoff = Backoff::default();
+    loop {
+        let response = transport
+            .send(request()?)
+            .await
+            .map_err(VendorError::Transport);
+        match response.and_then(|response| parse(&response)) {
+            Err(error) => {
+                backoff
+                    .retry_after(error, VendorError::is_retryable)
+                    .await?;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Returns `value` as a header value that is marked sensitive, so that it is never logged, as
+/// credentials and signatures must be.
+pub(crate) fn sensitive_header(value: &str) -> Result<HeaderValue, VendorError> {
+    let mut header = HeaderValue::from_str(value).map_err(http::Error::from)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+/// Encodes the JSON body of a request of the provider `kind`.
+#[cfg(feature = "_json")]
+pub(crate) fn json_body(kind: &str, body: &impl serde::Serialize) -> Result<Vec<u8>, VendorError> {
+    serde_json::to_vec(body).map_err(|error| {
+        VendorError::provider(kind, format!("cannot encode the request body: {error}"))
+    })
 }
 
 /// Decides whether a failed API call is made again, and waits before it is.
 ///
 /// A call is made at most [`MAX_ATTEMPTS`] times. The wait between attempts starts at one second
-/// and doubles. Callers build the request again for each attempt, so that a signed request gets
-/// a fresh timestamp.
+/// and doubles.
 #[derive(Debug)]
 pub(crate) struct Backoff {
     attempts: u32,

@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
-use std::fmt::{self, Debug, Formatter};
 use std::num::NonZeroU64;
 use std::str;
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request, Response};
+use http::{Method, Request, Response};
 use lers_http::{HttpTransport, ReqwestTransport};
 use lers_proto::Fqdn;
 use roxmltree::{Document, Node};
@@ -13,15 +12,12 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use crate::cloud_api::{self, Backoff, path_segment, query_string, send};
-use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
+use crate::cloud_api::{self, path_segment, query_string, sensitive_header};
+use crate::cloud_settings::{self, check_header_value, check_host_name, check_not_empty, invalid};
+use crate::cloud_vendor::{self, CloudVendor, ConfigurableVendor, ZoneMatch};
 use crate::config_error::ConfigError;
-use crate::dns_error::DnsError;
 use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
-use crate::provider_delegation::delegate_dns_provider;
-use crate::provider_options::ProviderOptions;
-use crate::provider_registry::ConfigurableProvider;
 use crate::record_name_style::RecordNameStyle;
 use crate::request_signing::{CanonicalRequest, sha256_hex};
 use crate::rrset_provider::{RrsetProvider, RrsetVendor, TxtRecordSet};
@@ -43,10 +39,6 @@ const API_PATH: &str = "/2013-04-01";
 const XML_NAMESPACE: &str = "https://route53.amazonaws.com/doc/2013-04-01/";
 /// Content type of a request with a body.
 const XML_CONTENT_TYPE: &str = "application/xml";
-/// Default TTL of the TXT records, in seconds.
-const DEFAULT_TTL: u32 = 60;
-/// Default timeout for a single API request, in seconds.
-const DEFAULT_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(30).unwrap();
 /// Hosted zones requested per lookup; the most that the API returns at once.
 const MAX_ZONES: &str = "100";
 /// Interval between the checks of whether a change has reached all Route 53 name servers.
@@ -93,7 +85,7 @@ pub struct Route53DnsConfig {
     #[serde(default = "default_ttl")]
     pub ttl: u32,
     /// Timeout for a single API request, in seconds.
-    #[serde(default = "default_timeout_secs")]
+    #[serde(default = "cloud_settings::default_timeout_secs")]
     pub timeout_secs: NonZeroU64,
     /// Maximum time, in seconds, to wait until Route 53 has applied a change on its name servers,
     /// and then until every authoritative name server of the zone serves the record: the
@@ -110,12 +102,9 @@ fn default_region() -> String {
     DEFAULT_REGION.to_owned()
 }
 
+/// Default TTL of the TXT records, in seconds.
 fn default_ttl() -> u32 {
-    DEFAULT_TTL
-}
-
-fn default_timeout_secs() -> NonZeroU64 {
-    DEFAULT_TIMEOUT_SECS
+    60
 }
 
 /// Provider that publishes TXT records through the API of Amazon Route 53.
@@ -135,12 +124,13 @@ fn default_timeout_secs() -> NonZeroU64 {
 /// the change (`INSYNC`), for at most the propagation timeout, and fails if they have not.
 /// The provider does not change record sets with a routing policy or alias records: presenting
 /// or cleaning up a value at a name that has one fails.
-pub struct Route53DnsProvider<T: HttpTransport = ReqwestTransport> {
-    engine: RrsetProvider<Route53<T>>,
-}
+///
+/// `new` builds the provider from a [`Route53DnsConfig`]; `with_transport` does too, with
+/// another [`HttpTransport`].
+pub type Route53DnsProvider<T = ReqwestTransport> = RrsetProvider<Route53<T>>;
 
 /// The requests of the Route 53 API.
-struct Route53<T> {
+pub struct Route53<T> {
     config: Route53DnsConfig,
     transport: T,
     /// Host name of the API, in lowercase.
@@ -176,50 +166,64 @@ struct ChangeInfo {
     status: String,
 }
 
-impl Route53DnsProvider {
-    /// Creates a provider that connects with a [`ReqwestTransport`], through the proxy of
-    /// `options` if it names one.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request, and
-    /// [`DnsError::Transport`] if the transport cannot be set up.
-    pub fn new(config: Route53DnsConfig, options: &ProviderOptions) -> Result<Self, DnsError> {
-        let timeout = Duration::from_secs(config.timeout_secs.get());
-        let transport = cloud_api::default_transport(KIND, timeout, options)?;
-        Self::with_transport(config, transport)
-    }
-}
+impl<T: HttpTransport> ConfigurableVendor for Route53<T> {
+    const DESCRIPTION: &'static str =
+        "Amazon Route 53: manages TXT records through the Route 53 API with an AWS access key";
+    const ALIASES: &'static [&'static str] = &["aws"];
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required("access_key_id", "Access key ID of an IAM user or role").secret(),
+        FieldSpec::required(
+            "secret_access_key",
+            "Secret access key that belongs to access_key_id",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "session_token",
+            "Session token of temporary credentials, such as those from AWS STS",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "hosted_zone_id",
+            "ID of the hosted zone that holds the records; the public hosted zone is found by \
+             name when unset",
+        ),
+        FieldSpec::optional(
+            "endpoint",
+            "Host name of the API; route53.amazonaws.com.cn in the China Regions",
+        )
+        .with_default(DEFAULT_ENDPOINT),
+        FieldSpec::optional(
+            "region",
+            "Region in the credential scope of the signature; cn-northwest-1 in the China \
+             Regions",
+        )
+        .with_default(DEFAULT_REGION),
+        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("60"),
+        cloud_settings::TIMEOUT_SECS,
+        FieldSpec::optional(
+            "propagation_timeout_secs",
+            "Maximum time, in seconds, to wait until Route 53 has applied a change, and then \
+             until every authoritative name server of the zone serves the record",
+        )
+        .with_default("120"),
+    ];
+    type Config = Route53DnsConfig;
+    type Transport = T;
 
-impl<T: HttpTransport> Route53DnsProvider<T> {
-    /// Creates a provider that sends its requests through `transport`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request.
-    pub fn with_transport(config: Route53DnsConfig, transport: T) -> Result<Self, DnsError> {
+    fn new(config: Route53DnsConfig, transport: T) -> Result<Self, ConfigError> {
         if !is_alphanumeric(config.access_key_id.expose_secret()) {
-            return Err(invalid_config(
+            return Err(invalid(
                 "access_key_id",
                 "must be letters and digits, such as `AKIAIOSFODNN7EXAMPLE`",
             ));
         }
-        if config.secret_access_key.expose_secret().is_empty() {
-            return Err(invalid_config("secret_access_key", "must not be empty"));
-        }
-        if let Some(token) = &config.session_token
-            && !is_header_token(token.expose_secret())
-        {
-            return Err(invalid_config(
-                "session_token",
-                "must be visible ASCII characters without spaces",
-            ));
-        }
+        check_not_empty("secret_access_key", &config.secret_access_key)?;
+        check_header_value("session_token", config.session_token.as_ref())?;
         let hosted_zone_id = match &config.hosted_zone_id {
             Some(id) => {
                 let id = id.strip_prefix("/hostedzone/").unwrap_or(id);
                 if !is_alphanumeric(id) {
-                    return Err(invalid_config(
+                    return Err(invalid(
                         "hosted_zone_id",
                         "must be the ID of a hosted zone, such as `Z1D633PJN98FT9`",
                     ));
@@ -228,26 +232,27 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
             }
             None => None,
         };
-        if !is_host_name(&config.endpoint) {
-            return Err(invalid_config(
-                "endpoint",
-                "must be a host name such as `route53.amazonaws.com`",
-            ));
-        }
+        check_host_name("endpoint", &config.endpoint, DEFAULT_ENDPOINT)?;
         if !is_region(&config.region) {
-            return Err(invalid_config(
+            return Err(invalid(
                 "region",
                 "must be the name of a region, such as `us-east-1`",
             ));
         }
         Ok(Self {
-            engine: RrsetProvider::new(Route53 {
-                host: config.endpoint.to_ascii_lowercase(),
-                config,
-                transport,
-                hosted_zone_id,
-            }),
+            host: config.endpoint.to_ascii_lowercase(),
+            config,
+            transport,
+            hosted_zone_id,
         })
+    }
+
+    fn config(&self) -> &Route53DnsConfig {
+        &self.config
+    }
+
+    fn request_timeout(config: &Route53DnsConfig) -> Duration {
+        Duration::from_secs(config.timeout_secs.get())
     }
 }
 
@@ -289,10 +294,13 @@ impl<T: HttpTransport> CloudVendor for Route53<T> {
                 .filter(|zone| !zone.private && same_name(&zone.name, candidate));
             if let Some(zone) = public.next() {
                 if public.next().is_some() {
-                    return Err(provider_error(format!(
-                        "several public hosted zones are named `{candidate}`; set \
-                         `hosted_zone_id` to choose one"
-                    )));
+                    return Err(VendorError::provider(
+                        KIND,
+                        format!(
+                            "several public hosted zones are named `{candidate}`; set \
+                             `hosted_zone_id` to choose one"
+                        ),
+                    ));
                 }
                 let id = zone.id.strip_prefix("/hostedzone/").unwrap_or(&zone.id);
                 return Ok(Some(ZoneMatch {
@@ -339,10 +347,13 @@ impl<T: HttpTransport> RrsetVendor for Route53<T> {
                 ttl,
                 values: set.values,
             })),
-            _ => Err(provider_error(format!(
-                "the TXT record set of `{fqdn}` has a routing policy or is an alias record, which \
-                 this provider does not change"
-            ))),
+            _ => Err(VendorError::provider(
+                KIND,
+                format!(
+                    "the TXT record set of `{fqdn}` has a routing policy or is an alias record, \
+                     which this provider does not change"
+                ),
+            )),
         }
     }
 
@@ -388,93 +399,22 @@ impl<T: HttpTransport> Route53<T> {
         body: &[u8],
         read: impl Fn(Node<'_, '_>) -> Option<R>,
     ) -> Result<R, VendorError> {
-        let mut backoff = Backoff::default();
-        loop {
-            let request = signed_request(
+        let request = || {
+            let now = OffsetDateTime::now_utc();
+            signed_request(
                 &self.config,
                 &self.host,
                 method,
                 path,
                 query,
                 body.to_vec(),
-                OffsetDateTime::now_utc(),
-            )?;
-            match send(&self.transport, request)
-                .await
-                .and_then(|response| parse_response(&response, &read))
-            {
-                Err(error) => {
-                    backoff
-                        .retry_after(error, VendorError::is_retryable)
-                        .await?;
-                }
-                result => return result,
-            }
-        }
-    }
-}
-
-impl<T: HttpTransport> Debug for Route53DnsProvider<T> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Route53DnsProvider")
-            .field("config", &self.engine.vendor().config)
-            .finish_non_exhaustive()
-    }
-}
-
-delegate_dns_provider!(Route53DnsProvider);
-
-impl ConfigurableProvider for Route53DnsProvider {
-    const KIND: &'static str = KIND;
-    const DESCRIPTION: &'static str =
-        "Amazon Route 53: manages TXT records through the Route 53 API with an AWS access key";
-    const ALIASES: &'static [&'static str] = &["aws"];
-    const FIELDS: &'static [FieldSpec] = &[
-        FieldSpec::required("access_key_id", "Access key ID of an IAM user or role").secret(),
-        FieldSpec::required(
-            "secret_access_key",
-            "Secret access key that belongs to access_key_id",
-        )
-        .secret(),
-        FieldSpec::optional(
-            "session_token",
-            "Session token of temporary credentials, such as those from AWS STS",
-        )
-        .secret(),
-        FieldSpec::optional(
-            "hosted_zone_id",
-            "ID of the hosted zone that holds the records; the public hosted zone is found by \
-             name when unset",
-        ),
-        FieldSpec::optional(
-            "endpoint",
-            "Host name of the API; route53.amazonaws.com.cn in the China Regions",
-        )
-        .with_default(DEFAULT_ENDPOINT),
-        FieldSpec::optional(
-            "region",
-            "Region in the credential scope of the signature; cn-northwest-1 in the China \
-             Regions",
-        )
-        .with_default(DEFAULT_REGION),
-        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("60"),
-        FieldSpec::optional(
-            "timeout_secs",
-            "Timeout for a single API request, in seconds",
-        )
-        .with_default("30"),
-        FieldSpec::optional(
-            "propagation_timeout_secs",
-            "Maximum time, in seconds, to wait until Route 53 has applied a change, and then \
-             until every authoritative name server of the zone serves the record",
-        )
-        .with_default("120"),
-    ];
-    type Config = Route53DnsConfig;
-
-    fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
-        Self::new(config, options)
+                now,
+            )
+        };
+        cloud_api::call(&self.transport, request, |response| {
+            parse_response(response, &read)
+        })
+        .await
     }
 }
 
@@ -500,16 +440,14 @@ fn signed_request(
         headers.insert("x-amz-security-token", token.expose_secret());
     }
     let canonical = CanonicalRequest::new(method, path, query, &headers, &sha256_hex(&body));
-    let mut authorization = HeaderValue::from_str(&sigv4_signer::authorization(
+    let authorization = sensitive_header(&sigv4_signer::authorization(
         config.access_key_id.expose_secret(),
         config.secret_access_key.expose_secret(),
         &config.region,
         SERVICE,
         now,
         &canonical,
-    ))
-    .map_err(http::Error::from)?;
-    authorization.set_sensitive(true);
+    ))?;
     let uri = if query.is_empty() {
         format!("https://{host}{path}")
     } else {
@@ -524,9 +462,10 @@ fn signed_request(
         builder = builder.header(CONTENT_TYPE, XML_CONTENT_TYPE);
     }
     if let Some(token) = &config.session_token {
-        let mut token = HeaderValue::from_str(token.expose_secret()).map_err(http::Error::from)?;
-        token.set_sensitive(true);
-        builder = builder.header("x-amz-security-token", token);
+        builder = builder.header(
+            "x-amz-security-token",
+            sensitive_header(token.expose_secret())?,
+        );
     }
     Ok(builder.body(body)?)
 }
@@ -739,42 +678,12 @@ fn is_alphanumeric(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-/// Whether `value` can be the value of a header without changes.
-fn is_header_token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-/// Whether `value` is a host name.
-fn is_host_name(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-}
-
 /// Whether `value` can be the name of a region, such as `us-east-1`.
 fn is_region(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
-fn provider_error(message: String) -> VendorError {
-    VendorError::Dns(DnsError::Provider {
-        provider: KIND.to_owned(),
-        message,
-    })
-}
-
-fn invalid_config(key: &str, message: &str) -> DnsError {
-    DnsError::InvalidConfig {
-        kind: KIND.to_owned(),
-        source: Box::new(ConfigError::Invalid {
-            key: key.to_owned(),
-            message: message.to_owned(),
-        }),
-    }
 }
 
 #[cfg(test)]
@@ -791,8 +700,8 @@ mod tests {
             hosted_zone_id: None,
             endpoint: default_endpoint(),
             region: default_region(),
-            ttl: DEFAULT_TTL,
-            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            ttl: default_ttl(),
+            timeout_secs: cloud_settings::default_timeout_secs(),
             propagation_timeout_secs: None,
         }
     }

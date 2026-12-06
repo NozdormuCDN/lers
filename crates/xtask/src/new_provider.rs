@@ -55,17 +55,17 @@ impl Archetype {
         match self {
             Self::Crud => &[
                 "_engine-crud",
+                "_json",
                 "_signer-bearer",
                 "_url-encoding",
                 "_url-path",
-                "dep:serde_json",
             ],
             Self::Rrset => &[
                 "_engine-rrset",
+                "_json",
                 "_signer-bearer",
                 "_url-encoding",
                 "_url-path",
-                "dep:serde_json",
             ],
         }
     }
@@ -74,34 +74,43 @@ impl Archetype {
 /// The names of a new provider, which all follow from its kind name.
 #[derive(Debug, PartialEq, Eq)]
 struct Names {
-    /// The kind name, such as `hetzner`.
+    /// The kind name, such as `hetzner` or `example_vendor`.
     kind: String,
-    /// The prefix of the type names, such as `Hetzner` in `HetznerDnsProvider`.
+    /// The prefix of the type names: the words of the kind name, each capitalized, such as
+    /// `ExampleVendor` in `ExampleVendorDnsProvider`.
     type_prefix: String,
-    /// The module of the provider, such as `hetzner_dns_provider`.
+    /// The module of the provider, such as `example_vendor_dns_provider`.
     module: String,
-    /// The feature that compiles the provider, such as `provider-hetzner`.
+    /// The feature that compiles the provider, such as `provider-example_vendor`.
     feature: String,
 }
 
 impl Names {
-    /// Returns the names of the provider of kind `kind`, which must be lowercase ASCII letters and
-    /// digits that start with a letter.
+    /// Returns the names of the provider of kind `kind`, which must be words of lowercase ASCII
+    /// letters and digits joined by single `_`, starting with a letter.
     fn new(kind: &str) -> Result<Self, TaskError> {
-        let mut chars = kind.chars();
-        let Some(first) = chars.next().filter(char::is_ascii_lowercase) else {
-            return Err(TaskError::InvalidKind(kind.to_owned()));
+        let is_word = |word: &str| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         };
         let valid = kind.len() <= MAX_KIND_LEN
-            && kind
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+            && kind.starts_with(|first: char| first.is_ascii_lowercase())
+            && kind.split('_').all(is_word);
         if !valid {
             return Err(TaskError::InvalidKind(kind.to_owned()));
         }
+        let type_prefix = kind
+            .split('_')
+            .map(|word| {
+                let (first, rest) = word.split_at(1);
+                first.to_ascii_uppercase() + rest
+            })
+            .collect();
         Ok(Self {
             kind: kind.to_owned(),
-            type_prefix: first.to_ascii_uppercase().to_string() + chars.as_str(),
+            type_prefix,
             module: format!("{kind}_dns_provider"),
             feature: format!("{PROVIDER_FEATURE_PREFIX}{kind}"),
         })
@@ -253,17 +262,30 @@ mod tests {
             names("ns1").provider_path(),
             "crates/lers-dns/src/ns1_dns_provider.rs"
         );
+        assert_eq!(
+            names("example_vendor"),
+            Names {
+                kind: "example_vendor".to_owned(),
+                type_prefix: "ExampleVendor".to_owned(),
+                module: "example_vendor_dns_provider".to_owned(),
+                feature: "provider-example_vendor".to_owned(),
+            }
+        );
+        assert_eq!(names("dns_2go").type_prefix, "Dns2go");
     }
 
     #[test]
-    fn kinds_are_lowercase_letters_and_digits() {
+    fn kinds_are_words_of_lowercase_letters_and_digits() {
         let too_long = "a".repeat(33);
         for kind in [
             "",
             "1password",
             "Hetzner",
             "gandi-live",
-            "gandi_live",
+            "_gandi",
+            "gandi_",
+            "gandi__live",
+            "gandi_Live",
             "dns.example",
             "é",
             &too_long,
@@ -275,11 +297,13 @@ mod tests {
             );
         }
         assert!(Names::new(&"a".repeat(32)).is_ok());
+        assert!(Names::new("gandi_live").is_ok());
+        assert!(Names::new("a_1").is_ok());
     }
 
     #[test]
     fn rendered_templates_keep_no_placeholder() {
-        let names = names("hetzner");
+        let names = names("example_vendor");
         for archetype in [Archetype::Crud, Archetype::Rrset] {
             let (provider, tests) = archetype.templates();
             for template in [provider, tests] {
@@ -288,12 +312,17 @@ mod tests {
                 let rendered = names.render(template);
                 assert!(!rendered.contains("__"), "{archetype:?}: {rendered}");
             }
+            let provider = names.render(provider);
+            assert!(provider.contains("const KIND: &str = \"example_vendor\";"));
+            assert!(
+                provider.contains("pub type ExampleVendorDnsProvider<T = ReqwestTransport>"),
+                "{archetype:?}"
+            );
             assert!(
                 names
-                    .render(provider)
-                    .contains("pub struct HetznerDnsProvider")
+                    .render(tests)
+                    .contains("contract_tests!(ExampleVendorApi);")
             );
-            assert!(names.render(tests).contains("contract_tests!(HetznerApi);"));
         }
     }
 

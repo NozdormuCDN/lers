@@ -91,22 +91,29 @@ A provider is one module of `lers-dns` that drives one of two record engines: on
 create and delete a TXT record per value, as Cloudflare's does, and one for APIs that replace the
 whole TXT record set of a name, as Route 53's does. The engines find and cache the zone, keep the
 other values of a name, retry rate limits and transient failures, and let cleanup run again. The
-`lers` binary picks up a new provider without a change of its own.
+module holds only what is particular to the API: the configuration, and a vendor type with the
+requests, their authentication and the meaning of the API's errors. The provider type is an alias
+of the engine over that vendor, such as `CrudProvider<Cloudflare<T>>`, and the engine builds it
+from its configuration. The `lers` binary picks up a new provider without a change of its own.
 
 ```sh
 cargo xtask new-provider <KIND> --archetype crud    # or --archetype rrset
 ```
 
 writes `crates/lers-dns/src/<KIND>_dns_provider.rs` and `crates/lers-dns/tests/<KIND>.rs`, which
-pass the shared contract tests against a made-up JSON API from the start. It then prints the lines
-to add to `crates/lers-dns/Cargo.toml`, which are the `provider-<KIND>` feature, its entry in
-`all-providers` and its test target, and to `crates/lers-dns/src/lib.rs`, which are the module and
-its line in `register_plugins!`. Replace the made-up API with the real one where the TODO comments
-point, and run `cargo xtask check-features`, which builds and tests `lers-dns` with each provider
-alone. The contract tests in `crates/lers-dns/tests/support/contract.rs` check what every cloud
-provider does: it builds from its settings, with credentials read from files and kept out of its
-`Debug` output; it sends its requests through the configured proxy; it keeps two values of one
+pass the shared contract tests against a made-up JSON API from the start. `<KIND>` is the name that
+configurations use: lowercase letters and digits, with words joined by `_`, such as
+`example_vendor`, whose types are `ExampleVendorDnsProvider` and `ExampleVendorDnsConfig`. It then
+prints the lines to add to `crates/lers-dns/Cargo.toml`, which are the `provider-<KIND>` feature,
+its entry in `all-providers` and its test target, and to `crates/lers-dns/src/lib.rs`, which are the
+module and its line in `register_plugins!`. Replace the made-up API with the real one where the TODO
+comments point, and run `cargo xtask check-features`, which builds and tests `lers-dns` with each
+provider alone. The contract tests in `crates/lers-dns/tests/support/contract.rs` check what every
+cloud provider does: it builds from its settings, with credentials read from files and kept out of
+its `Debug` output; it sends its requests through the configured proxy; it keeps two values of one
 name; it cleans up a record that is gone; and it retries or reports API errors by their kind.
+`crates/lers-dns/tests/proxy.rs` also builds every cloud provider in the registry from its required
+settings alone, a new one included, and checks that its requests go through the proxy.
 
 ## Security baseline
 

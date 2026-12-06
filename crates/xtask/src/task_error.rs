@@ -41,8 +41,8 @@ pub(crate) enum TaskError {
     EmptyRoot(PathBuf),
     /// A manifest that should declare `provider-*` features declares none.
     NoProviderFeatures(PathBuf),
-    /// The kind name of a new DNS provider is not lowercase ASCII letters and digits that start
-    /// with a letter, or it is too long.
+    /// The kind name of a new DNS provider is not words of lowercase ASCII letters and digits
+    /// joined by `_` that start with a letter, or it is too long.
     InvalidKind(String),
     /// lers-dns has a provider of the kind already.
     ProviderExists {
@@ -79,8 +79,8 @@ impl fmt::Display for TaskError {
             }
             Self::InvalidKind(kind) => write!(
                 f,
-                "`{kind}` is not a kind name: use at most 32 lowercase ASCII letters and digits, \
-                 starting with a letter"
+                "`{kind}` is not a kind name: use at most 32 lowercase ASCII letters, digits and \
+                 single `_` between them, starting with a letter"
             ),
             Self::ProviderExists { feature, path } => {
                 write!(f, "{} declares `{feature}` already", path.display())

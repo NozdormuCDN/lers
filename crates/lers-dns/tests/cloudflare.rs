@@ -524,6 +524,7 @@ fn debug_output_hides_the_token() -> TestResult {
         CloudflareDnsProvider::with_transport(config("")?, ScriptedTransport::default())?;
     let debug = format!("{provider:?}");
     assert!(!debug.contains(TOKEN), "{debug}");
-    assert!(debug.contains("CloudflareDnsProvider"), "{debug}");
+    assert!(debug.contains("kind: \"cloudflare\""), "{debug}");
+    assert!(debug.contains("CloudflareDnsConfig"), "{debug}");
     Ok(())
 }

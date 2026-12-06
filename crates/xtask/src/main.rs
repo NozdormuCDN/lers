@@ -69,7 +69,8 @@ enum Task {
     /// which work against a made-up JSON API until the real one replaces it, and prints the lines
     /// that compile and register the provider.
     NewProvider {
-        /// Kind name of the provider: lowercase ASCII letters and digits, starting with a letter
+        /// Kind name of the provider: words of lowercase ASCII letters and digits joined by `_`,
+        /// starting with a letter, such as `hetzner` or `example_vendor`
         kind: String,
         /// The record engine that the provider drives, which follows from how its API stores TXT
         /// records
