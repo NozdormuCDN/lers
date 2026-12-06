@@ -4,6 +4,7 @@ description = "Multi-tenant, stateless DNS provider contract, registry and built
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]

@@ -4,6 +4,7 @@ description = "Development checks for the lers workspace, run as `cargo xtask <t
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 # Never published, whatever the workspace default becomes.
 publish = false
 
