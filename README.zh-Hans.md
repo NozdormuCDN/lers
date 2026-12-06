@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/NozdormuCDN/lers/actions/workflows/ci.yml/badge.svg)](https://github.com/NozdormuCDN/lers/actions/workflows/ci.yml)
 [![Rust 1.99.0](https://img.shields.io/badge/rust-1.99.0-orange)](rust-toolchain.toml)
-[![许可证：UNLICENSED](https://img.shields.io/badge/license-UNLICENSED-lightgrey)](#许可证)
+[![许可证：MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![standard-readme compliant](https://img.shields.io/badge/readme%20style-standard-brightgreen)](https://github.com/RichardLitt/standard-readme)
 [![English](https://img.shields.io/badge/README-English-blue)](README.md)
 
@@ -29,6 +29,7 @@ lers 从任何支持 ACME 的证书颁发机构（CA，例如 Let's Encrypt）�
 - [Merkle 树证书](#merkle-树证书)
 - [路线图](#路线图)
 - [API](#api)
+- [主要维护人员](#主要维护人员)
 - [参与贡献方式](#参与贡献方式)
   - [开发门禁](#开发门禁)
   - [端到端测试](#端到端测试)
@@ -238,6 +239,10 @@ dns_provider = "public-dns"
 | `lers-core` | 类型状态的 `AcmeClient` 和 `OrderFlow`、`Issuer` 引擎、nonce 处理与重试、续期策略、`Renewer`、`CertWatch` 热重载；启用 `mtc` 特性时还包括 Merkle 树证书的下载，含基于地标的证书 |
 | `lers-cli` | `lers` 二进制文件：`account`、`cert`、`dns` 和 `daemon` 命令；启用 `mtc` 特性时支持 Merkle 树证书 |
 
+## 主要维护人员
+
+[@JamCh01](https://github.com/JamCh01)
+
 ## 参与贡献方式
 
 欢迎在 [GitHub issues](https://github.com/NozdormuCDN/lers/issues) 中提问和报告缺陷，也欢迎提交 pull request：每个 pull request 都必须通过下文的开发门禁，CI 通过后以 squash 方式合并。项目遵循以下约定：
@@ -297,4 +302,4 @@ cargo xtask new-provider <KIND> --archetype crud    # 或 --archetype rrset
 
 ## 许可证
 
-UNLICENSED © 2026 lers 作者。尚未选定许可证，因此作者保留全部权利：除 GitHub 服务条款允许的范围外，不得使用、复制、修改或分发本代码。
+[MIT](LICENSE) © 2026 lers 作者

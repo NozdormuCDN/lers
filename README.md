@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/NozdormuCDN/lers/actions/workflows/ci.yml/badge.svg)](https://github.com/NozdormuCDN/lers/actions/workflows/ci.yml)
 [![Rust 1.99.0](https://img.shields.io/badge/rust-1.99.0-orange)](rust-toolchain.toml)
-[![License: UNLICENSED](https://img.shields.io/badge/license-UNLICENSED-lightgrey)](#license)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![standard-readme compliant](https://img.shields.io/badge/readme%20style-standard-brightgreen)](https://github.com/RichardLitt/standard-readme)
 [![简体中文](https://img.shields.io/badge/README-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-blue)](README.zh-Hans.md)
 
@@ -36,6 +36,7 @@ crates.io yet.
 - [Merkle Tree Certificates](#merkle-tree-certificates)
 - [Roadmap](#roadmap)
 - [API](#api)
+- [Maintainers](#maintainers)
 - [Contributing](#contributing)
   - [Development gates](#development-gates)
   - [End-to-end tests](#end-to-end-tests)
@@ -355,6 +356,10 @@ doc --workspace --no-deps --all-features --open` builds their documentation.
 | `lers-core` | Typestate `AcmeClient` and `OrderFlow`, the `Issuer` engine, nonce handling and retries, renewal policy, the `Renewer`, `CertWatch` hot reload; Merkle Tree Certificate downloads, including the landmark-relative certificate, with the `mtc` feature |
 | `lers-cli` | The `lers` binary: `account`, `cert`, `dns` and `daemon` commands; Merkle Tree Certificates with the `mtc` feature |
 
+## Maintainers
+
+[@JamCh01](https://github.com/JamCh01)
+
 ## Contributing
 
 Questions and bug reports are welcome in
@@ -461,6 +466,4 @@ settings alone, a new one included, and checks that its requests go through the 
 
 ## License
 
-UNLICENSED © 2026 the lers authors. No license has been chosen yet, so the authors keep all rights:
-the code may not be used, copied, modified or distributed beyond what GitHub's Terms of Service
-allow.
+[MIT](LICENSE) © 2026 the lers authors

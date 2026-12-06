@@ -4,6 +4,7 @@ description = "Account and certificate storage abstraction for lers, with built-
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]
