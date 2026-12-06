@@ -45,7 +45,7 @@ _engine = ["_cloud-api"]
 # The engine of providers whose API creates and deletes one TXT record per value.
 _engine-crud = ["_engine"]
 # The engine of providers whose API replaces the whole TXT record set of a name.
-_engine-rrset = ["_cloud-api", "tokio/sync"]
+_engine-rrset = ["_engine", "tokio/sync"]
 # Percent-encoding and canonical query strings.
 _url-encoding = ["_cloud-api"]
 # Checks for identifiers that go into a URL path.

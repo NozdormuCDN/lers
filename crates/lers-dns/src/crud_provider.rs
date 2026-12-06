@@ -101,7 +101,7 @@ impl<V: CrudVendor> CrudProvider<V> {
             // The value is already published, for example by an earlier attempt whose answer
             // was lost; cleanup will find the record by its value.
             Err(error) if error.kind() == VendorErrorKind::Conflict => Ok(()),
-            Err(error) => Err(self.zone_error(fqdn, error)),
+            Err(error) => Err(self.zones.zone_error(fqdn, error)),
         }
     }
 
@@ -120,7 +120,7 @@ impl<V: CrudVendor> CrudProvider<V> {
             .vendor
             .list_txt(&zone.zone, fqdn, &name)
             .await
-            .map_err(|error| self.zone_error(fqdn, error))?;
+            .map_err(|error| self.zones.zone_error(fqdn, error))?;
         for record in records {
             if txt_matches(&record.content, value) {
                 self.delete(&zone.zone, &record.record).await?;
@@ -135,16 +135,6 @@ impl<V: CrudVendor> CrudProvider<V> {
             Err(error) if error.kind() == VendorErrorKind::NotFound => Ok(()),
             result => result,
         }
-    }
-
-    /// Returns `error`, the failure of a request in the zone of `fqdn`. If the vendor no longer
-    /// knows the zone, which may be gone or replaced by one with another handle, the next request
-    /// looks it up again.
-    fn zone_error(&self, fqdn: &Fqdn, error: VendorError) -> VendorError {
-        if error.kind() == VendorErrorKind::NotFound {
-            self.zones.forget(fqdn);
-        }
-        error
     }
 }
 

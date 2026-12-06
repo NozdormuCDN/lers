@@ -7,24 +7,24 @@ use std::time::Duration;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderValue, Method, Request, Response};
 use lers_http::{HttpTransport, ReqwestTransport};
-use lers_proto::{Dns01TxtValue, Fqdn};
+use lers_proto::Fqdn;
 use roxmltree::{Document, Node};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use time::OffsetDateTime;
-use tokio::sync::Mutex;
 
-use crate::cloud_api::{
-    self, Backoff, path_segment, query_string, send, txt_matches, zone_candidates,
-};
+use crate::cloud_api::{self, Backoff, path_segment, query_string, send};
+use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
 use crate::config_error::ConfigError;
 use crate::dns_error::DnsError;
-use crate::dns_provider::DnsProvider;
 use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
+use crate::provider_delegation::delegate_dns_provider;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
+use crate::record_name_style::RecordNameStyle;
 use crate::request_signing::{CanonicalRequest, sha256_hex};
+use crate::rrset_provider::{RrsetProvider, RrsetVendor, TxtRecordSet};
 use crate::sigv4_signer;
 use crate::vendor_error::{VendorError, VendorErrorKind};
 
@@ -126,22 +126,27 @@ fn default_timeout_secs() -> NonZeroU64 {
 /// A change deletes the set as it was read and creates its replacement in one batch, which Route
 /// 53 applies only as a whole: if another client changed the set in the meantime, the batch
 /// fails, and the provider reads the set again and retries. One instance changes one record set
-/// at a time. Because changes use the `DELETE` and `CREATE` actions and never `UPSERT`, an IAM
-/// policy that limits `route53:ChangeResourceRecordSetsActions` must allow both.
+/// of a hosted zone at a time, because Route 53 rejects a request that comes while it still
+/// processes another for the same hosted zone. Because changes use the `DELETE` and `CREATE`
+/// actions and never `UPSERT`, an IAM policy that limits
+/// `route53:ChangeResourceRecordSetsActions` must allow both.
 ///
 /// Presenting a value waits until Route 53 reports that all of its name servers have applied
 /// the change (`INSYNC`), for at most the propagation timeout, and fails if they have not.
 /// The provider does not change record sets with a routing policy or alias records: presenting
 /// or cleaning up a value at a name that has one fails.
-pub struct Route53DnsProvider<T = ReqwestTransport> {
+pub struct Route53DnsProvider<T: HttpTransport = ReqwestTransport> {
+    engine: RrsetProvider<Route53<T>>,
+}
+
+/// The requests of the Route 53 API.
+struct Route53<T> {
     config: Route53DnsConfig,
     transport: T,
     /// Host name of the API, in lowercase.
     host: String,
     /// The configured hosted zone ID, without the `/hostedzone/` prefix.
     hosted_zone_id: Option<String>,
-    /// Held while a record set is read and changed.
-    changing: Mutex<()>,
 }
 
 /// A hosted zone, as `ListHostedZonesByName` lists it.
@@ -164,61 +169,11 @@ struct ListedRecordSet {
     special: bool,
 }
 
-/// The TXT record set of a name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TxtRecordSet {
-    ttl: u32,
-    /// The values as Route 53 lists them: in double quotes, with escape sequences.
-    values: Vec<String>,
-}
-
 /// The ID and status of a change.
 #[derive(Debug)]
 struct ChangeInfo {
     id: String,
     status: String,
-}
-
-/// A change to the values of a TXT record set.
-#[derive(Clone, Copy)]
-enum Edit<'a> {
-    /// Adds a value, and gives the set this TTL.
-    Add(&'a Dns01TxtValue, u32),
-    /// Removes a value.
-    Remove(&'a Dns01TxtValue),
-}
-
-impl Edit<'_> {
-    /// Returns the set that results from this edit of `current`.
-    fn apply(self, current: Option<&TxtRecordSet>) -> Option<TxtRecordSet> {
-        match self {
-            Self::Add(value, ttl) => {
-                let mut values = current.map(|set| set.values.clone()).unwrap_or_default();
-                if values.iter().any(|existing| txt_matches(existing, value)) {
-                    return current.cloned();
-                }
-                values.push(format!("\"{value}\""));
-                Some(TxtRecordSet { ttl, values })
-            }
-            Self::Remove(value) => {
-                let current = current?;
-                let values: Vec<String> = current
-                    .values
-                    .iter()
-                    .filter(|existing| !txt_matches(existing, value))
-                    .cloned()
-                    .collect();
-                if values.is_empty() {
-                    None
-                } else {
-                    Some(TxtRecordSet {
-                        ttl: current.ttl,
-                        values,
-                    })
-                }
-            }
-        }
-    }
 }
 
 impl Route53DnsProvider {
@@ -286,86 +241,82 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
             ));
         }
         Ok(Self {
-            host: config.endpoint.to_ascii_lowercase(),
-            config,
-            transport,
-            hosted_zone_id,
-            changing: Mutex::new(()),
+            engine: RrsetProvider::new(Route53 {
+                host: config.endpoint.to_ascii_lowercase(),
+                config,
+                transport,
+                hosted_zone_id,
+            }),
         })
     }
+}
 
-    /// Adds `value` to the TXT record set of `fqdn`, and waits until the change is in sync.
-    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
-        let zone_id = self.hosted_zone_id(fqdn).await?;
-        let change = self
-            .change(&zone_id, fqdn, Edit::Add(value, self.config.ttl))
-            .await?;
-        if let Some(change) = change
-            && change.status != IN_SYNC
-        {
-            let timeout = self.propagation_timeout();
-            return tokio::time::timeout(timeout, self.wait_until_in_sync(&change.id))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(VendorError::Dns(DnsError::Timeout {
-                        provider: KIND.to_owned(),
-                        timeout,
-                    }))
-                });
-        }
-        Ok(())
+impl<T: HttpTransport> CloudVendor for Route53<T> {
+    const KIND: &'static str = KIND;
+    const RECORD_NAME_STYLE: RecordNameStyle = RecordNameStyle::FqdnWithTrailingDot;
+    /// The hosted zone ID, without the `/hostedzone/` prefix.
+    type Zone = String;
+
+    fn propagation(&self) -> Propagation {
+        cloud_vendor::propagation(self.config.ttl, self.config.propagation_timeout_secs)
     }
 
-    /// Removes `value` from the TXT record set of `fqdn`.
-    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
-        let zone_id = self.hosted_zone_id(fqdn).await?;
-        self.change(&zone_id, fqdn, Edit::Remove(value)).await?;
-        Ok(())
-    }
-
-    /// Applies `edit` to the TXT record set of `fqdn` in the hosted zone `zone_id`, and returns
-    /// the change, or `None` if the set stays as it is.
-    ///
-    /// The change deletes the set as it was read and creates the edited one in one batch. If
-    /// the set has changed since it was read, Route 53 rejects the batch, and the set is read
-    /// and edited again.
-    async fn change(
+    /// Returns the configured hosted zone, or else the public hosted zone named after the most
+    /// specific candidate.
+    async fn find_zone(
         &self,
-        zone_id: &str,
-        fqdn: &Fqdn,
-        edit: Edit<'_>,
-    ) -> Result<Option<ChangeInfo>, VendorError> {
-        let _changing = self.changing.lock().await;
-        let path = format!("{API_PATH}/hostedzone/{zone_id}/rrset/");
-        let mut backoff = Backoff::default();
-        loop {
-            let current = self.txt_record_set(zone_id, fqdn).await?;
-            let edited = edit.apply(current.as_ref());
-            if edited == current {
-                return Ok(None);
-            }
-            let body = change_batch(fqdn, current.as_ref(), edited.as_ref());
-            match self
-                .call(&Method::POST, &path, "", &body, read_change_info)
-                .await
-            {
-                Ok(change) => return Ok(Some(change)),
-                Err(error) => {
-                    backoff
-                        .retry_after(error, |error| error.kind() == VendorErrorKind::Conflict)
-                        .await?;
+        _: &Fqdn,
+        candidates: &[Fqdn],
+    ) -> Result<Option<ZoneMatch<String>>, VendorError> {
+        if let Some(id) = &self.hosted_zone_id {
+            return Ok(Some(ZoneMatch {
+                apex: None,
+                zone: id.clone(),
+            }));
+        }
+        let path = format!("{API_PATH}/hostedzonesbyname");
+        for candidate in candidates {
+            // The list starts at the zones named `candidate`, if there are any.
+            let query = query_string(&[
+                ("dnsname", candidate.without_trailing_dot()),
+                ("maxitems", MAX_ZONES),
+            ]);
+            let zones = self
+                .call(&Method::GET, &path, &query, &[], read_hosted_zones)
+                .await?;
+            let mut public = zones
+                .into_iter()
+                .filter(|zone| !zone.private && same_name(&zone.name, candidate));
+            if let Some(zone) = public.next() {
+                if public.next().is_some() {
+                    return Err(provider_error(format!(
+                        "several public hosted zones are named `{candidate}`; set \
+                         `hosted_zone_id` to choose one"
+                    )));
                 }
+                let id = zone.id.strip_prefix("/hostedzone/").unwrap_or(&zone.id);
+                return Ok(Some(ZoneMatch {
+                    apex: Some(candidate.clone()),
+                    zone: path_segment(id, "hosted zone ID")?.to_owned(),
+                }));
             }
         }
+        Ok(None)
     }
+}
 
-    /// Reads the TXT record set of `fqdn` in the hosted zone `zone_id`.
-    async fn txt_record_set(
+impl<T: HttpTransport> RrsetVendor for Route53<T> {
+    const CHANGE_POLLING_INTERVAL: Duration = CHANGE_POLLING_INTERVAL;
+    /// The change ID, without the `/change/` prefix.
+    type Change = String;
+
+    async fn read_txt(
         &self,
-        zone_id: &str,
+        zone: &String,
         fqdn: &Fqdn,
+        _: &str,
     ) -> Result<Option<TxtRecordSet>, VendorError> {
-        let path = format!("{API_PATH}/hostedzone/{zone_id}/rrset");
+        let path = format!("{API_PATH}/hostedzone/{zone}/rrset");
         // The list starts at the first record set whose name and type do not come before these
         // in the order of the list: the TXT record set of `fqdn`, if it exists.
         let query = query_string(&[
@@ -395,58 +346,38 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
         }
     }
 
-    /// Returns the ID of the hosted zone that holds `fqdn`: the configured one, or else the
-    /// public hosted zone whose name is the longest suffix of `fqdn`.
-    async fn hosted_zone_id(&self, fqdn: &Fqdn) -> Result<String, VendorError> {
-        if let Some(id) = &self.hosted_zone_id {
-            return Ok(id.clone());
+    /// Deletes the set as it was read and creates the edited one in one batch, which Route 53
+    /// rejects if the set has changed since it was read.
+    async fn write_txt(
+        &self,
+        zone: &String,
+        _: &Fqdn,
+        name: &str,
+        current: Option<&TxtRecordSet>,
+        edited: Option<&TxtRecordSet>,
+    ) -> Result<Option<String>, VendorError> {
+        let path = format!("{API_PATH}/hostedzone/{zone}/rrset/");
+        let body = change_batch(name, current, edited);
+        let change = self
+            .call(&Method::POST, &path, "", &body, read_change_info)
+            .await?;
+        if change.status == IN_SYNC {
+            return Ok(None);
         }
-        let path = format!("{API_PATH}/hostedzonesbyname");
-        for candidate in zone_candidates(fqdn) {
-            // The list starts at the zones named `candidate`, if there are any.
-            let query = query_string(&[
-                ("dnsname", candidate.without_trailing_dot()),
-                ("maxitems", MAX_ZONES),
-            ]);
-            let zones = self
-                .call(&Method::GET, &path, &query, &[], read_hosted_zones)
-                .await?;
-            let mut public = zones
-                .into_iter()
-                .filter(|zone| !zone.private && same_name(&zone.name, &candidate));
-            if let Some(zone) = public.next() {
-                if public.next().is_some() {
-                    return Err(provider_error(format!(
-                        "several public hosted zones are named `{candidate}`; set \
-                         `hosted_zone_id` to choose one"
-                    )));
-                }
-                let id = zone.id.strip_prefix("/hostedzone/").unwrap_or(&zone.id);
-                return Ok(path_segment(id, "hosted zone ID")?.to_owned());
-            }
-        }
-        Err(VendorError::Dns(DnsError::ZoneNotFound {
-            provider: KIND.to_owned(),
-            name: fqdn.to_string(),
-        }))
+        let id = change.id.strip_prefix("/change/").unwrap_or(&change.id);
+        Ok(Some(path_segment(id, "change ID")?.to_owned()))
     }
 
-    /// Checks the change `id` every [`CHANGE_POLLING_INTERVAL`] until Route 53 reports that all
-    /// of its name servers have applied it.
-    async fn wait_until_in_sync(&self, id: &str) -> Result<(), VendorError> {
-        let id = id.strip_prefix("/change/").unwrap_or(id);
-        let path = format!("{API_PATH}/change/{}", path_segment(id, "change ID")?);
-        loop {
-            tokio::time::sleep(CHANGE_POLLING_INTERVAL).await;
-            let change = self
-                .call(&Method::GET, &path, "", &[], read_change_info)
-                .await?;
-            if change.status == IN_SYNC {
-                return Ok(());
-            }
-        }
+    async fn is_applied(&self, change: &String) -> Result<bool, VendorError> {
+        let path = format!("{API_PATH}/change/{change}");
+        let change = self
+            .call(&Method::GET, &path, "", &[], read_change_info)
+            .await?;
+        Ok(change.status == IN_SYNC)
     }
+}
 
+impl<T: HttpTransport> Route53<T> {
     /// Sends `method path?query` with `body`, retrying transient failures and rate limits, and
     /// returns what `read` finds in the response.
     async fn call<R>(
@@ -481,49 +412,18 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
             }
         }
     }
-
-    /// The longest time to wait for a change to reach all Route 53 name servers.
-    fn propagation_timeout(&self) -> Duration {
-        self.config
-            .propagation_timeout_secs
-            .map_or(Propagation::default().timeout, Duration::from_secs)
-    }
 }
 
-impl<T> Debug for Route53DnsProvider<T> {
+impl<T: HttpTransport> Debug for Route53DnsProvider<T> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Route53DnsProvider")
-            .field("config", &self.config)
+            .field("config", &self.engine.vendor().config)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: HttpTransport> DnsProvider for Route53DnsProvider<T> {
-    fn name(&self) -> &str {
-        KIND
-    }
-
-    fn propagation(&self) -> Propagation {
-        Propagation {
-            timeout: self.propagation_timeout(),
-            ttl: self.config.ttl,
-            ..Propagation::default()
-        }
-    }
-
-    async fn present(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
-        self.add(fqdn, value)
-            .await
-            .map_err(|error| error.into_dns_error(KIND))
-    }
-
-    async fn cleanup(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
-        self.remove(fqdn, value)
-            .await
-            .map_err(|error| error.into_dns_error(KIND))
-    }
-}
+delegate_dns_provider!(Route53DnsProvider);
 
 impl ConfigurableProvider for Route53DnsProvider {
     const KIND: &'static str = KIND;
@@ -632,9 +532,9 @@ fn signed_request(
 }
 
 /// Builds the body of a `ChangeResourceRecordSets` request that replaces the TXT record set
-/// `current` of `fqdn` with `edited`; either can be absent.
+/// `current` named `name` with `edited`; either can be absent.
 fn change_batch(
-    fqdn: &Fqdn,
+    name: &str,
     current: Option<&TxtRecordSet>,
     edited: Option<&TxtRecordSet>,
 ) -> Vec<u8> {
@@ -646,14 +546,17 @@ fn change_batch(
         let Some(set) = set else {
             continue;
         };
-        let ttl = set.ttl.to_string();
         for part in [
             "<Change><Action>",
             action,
             "</Action><ResourceRecordSet><Name>",
-            fqdn.as_str(),
+        ] {
+            xml.push_str(part);
+        }
+        push_escaped(&mut xml, name);
+        for part in [
             "</Name><Type>TXT</Type><TTL>",
-            &ttl,
+            &set.ttl.to_string(),
             "</TTL><ResourceRecords>",
         ] {
             xml.push_str(part);
@@ -972,7 +875,7 @@ mod tests {
 
     #[test]
     fn change_batches_replace_the_set_as_it_was_read() {
-        let fqdn = Fqdn::try_new("_acme-challenge.example.com").expect("valid name");
+        let name = "_acme-challenge.example.com.";
         let current = TxtRecordSet {
             ttl: 300,
             values: vec!["\"a&b<c>\"".to_owned()],
@@ -982,7 +885,7 @@ mod tests {
             values: vec!["\"a&b<c>\"".to_owned(), "\"new\"".to_owned()],
         };
 
-        let body = change_batch(&fqdn, Some(&current), Some(&edited));
+        let body = change_batch(name, Some(&current), Some(&edited));
 
         let text = str::from_utf8(&body).expect("the body is UTF-8");
         assert_eq!(
@@ -1010,8 +913,8 @@ mod tests {
             .collect();
         assert_eq!(values, ["\"a&b<c>\"", "\"a&b<c>\"", "\"new\""]);
 
-        let created = change_batch(&fqdn, None, Some(&edited));
-        let deleted = change_batch(&fqdn, Some(&current), None);
+        let created = change_batch(name, None, Some(&edited));
+        let deleted = change_batch(name, Some(&current), None);
         let actions = |body: &[u8]| -> Vec<String> {
             let text = str::from_utf8(body).expect("the body is UTF-8");
             let document = Document::parse(text).expect("the body is XML");

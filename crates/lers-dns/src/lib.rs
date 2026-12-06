@@ -42,6 +42,8 @@ mod dyn_dns_provider;
 #[cfg(feature = "provider-exec")]
 mod exec_dns_provider;
 mod field_spec;
+#[cfg(feature = "_engine-rrset")]
+mod keyed_mutex;
 #[cfg(feature = "provider-memory")]
 mod memory_dns_provider;
 mod plugin_registration;
@@ -57,6 +59,8 @@ mod record_name_style;
 mod request_signing;
 #[cfg(feature = "provider-route53")]
 mod route53_dns_provider;
+#[cfg(feature = "_engine-rrset")]
+mod rrset_provider;
 #[cfg(feature = "_signer-sigv4")]
 mod sigv4_signer;
 #[cfg(feature = "_signer-tc3")]

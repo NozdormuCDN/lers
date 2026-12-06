@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::cloud_api::zone_candidates;
 use crate::cloud_vendor::{CloudVendor, ZoneMatch};
 use crate::dns_error::DnsError;
-use crate::vendor_error::VendorError;
+use crate::vendor_error::{VendorError, VendorErrorKind};
 
 /// How long a zone that was found is kept: long enough for the presentations and cleanups of one
 /// order, short enough that a daemon finds a zone again in its next round.
@@ -57,9 +57,14 @@ impl<Z: Clone> ZoneCache<Z> {
         Ok(zone)
     }
 
-    /// Forgets the zone of `fqdn`, for example because the vendor no longer knows it.
-    pub(crate) fn forget(&self, fqdn: &Fqdn) {
-        self.lock().remove(fqdn);
+    /// Returns `error`, the failure of a request in the zone of `fqdn`. If the vendor no longer
+    /// knows the zone, which may be gone or replaced by one with another handle, the zone is
+    /// forgotten, so that the next request looks it up again.
+    pub(crate) fn zone_error(&self, fqdn: &Fqdn, error: VendorError) -> VendorError {
+        if error.kind() == VendorErrorKind::NotFound {
+            self.lock().remove(fqdn);
+        }
+        error
     }
 
     /// Returns the zone of `fqdn` if it was found less than [`ZONE_LIFETIME`] ago.
