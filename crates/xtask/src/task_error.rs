@@ -41,6 +41,18 @@ pub(crate) enum TaskError {
     EmptyRoot(PathBuf),
     /// A manifest that should declare `provider-*` features declares none.
     NoProviderFeatures(PathBuf),
+    /// The kind name of a new DNS provider is not lowercase ASCII letters and digits that start
+    /// with a letter, or it is too long.
+    InvalidKind(String),
+    /// lers-dns has a provider of the kind already.
+    ProviderExists {
+        /// The feature of the provider.
+        feature: String,
+        /// The manifest that declares it.
+        path: PathBuf,
+    },
+    /// The output of a task could not be written.
+    Output(io::Error),
     /// A feature of a manifest that should turn on a list of features misses some of them.
     IncompleteFeature {
         /// The manifest.
@@ -65,6 +77,15 @@ impl fmt::Display for TaskError {
             Self::NoProviderFeatures(path) => {
                 write!(f, "found no `provider-*` features in {}", path.display())
             }
+            Self::InvalidKind(kind) => write!(
+                f,
+                "`{kind}` is not a kind name: use at most 32 lowercase ASCII letters and digits, \
+                 starting with a letter"
+            ),
+            Self::ProviderExists { feature, path } => {
+                write!(f, "{} declares `{feature}` already", path.display())
+            }
+            Self::Output(_) => write!(f, "could not write the output"),
             Self::IncompleteFeature {
                 path,
                 feature,
@@ -82,11 +103,15 @@ impl fmt::Display for TaskError {
 impl Error for TaskError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Spawn { source, .. } | Self::Io { source, .. } => Some(source),
+            Self::Spawn { source, .. } | Self::Io { source, .. } | Self::Output(source) => {
+                Some(source)
+            }
             Self::Failed { .. }
             | Self::PebbleNotReady { .. }
             | Self::EmptyRoot(_)
             | Self::NoProviderFeatures(_)
+            | Self::InvalidKind(_)
+            | Self::ProviderExists { .. }
             | Self::IncompleteFeature { .. } => None,
         }
     }

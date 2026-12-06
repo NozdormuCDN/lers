@@ -1,0 +1,165 @@
+//! The `__kind__` provider against a scripted API.
+
+mod support;
+
+use std::error::Error;
+
+use http::{Method, StatusCode};
+use lers_dns::{DnsProvider, __Name__DnsProvider};
+use lers_proto::Dns01TxtValue;
+use serde_json::{Value, json};
+
+use crate::support::contract::{CloudApi, ErrorReply, contract_tests};
+use crate::support::{ScriptedTransport, TestResult, challenge_name, values};
+
+const API: &str = "https://api.__kind__.example/v1";
+const TOKEN: &str = "__kind__-test-token";
+const ZONE_ID: &str = "zone-1";
+/// The challenge name, relative to the zone `example.com`.
+const NAME: &str = "_acme-challenge";
+
+fn zones_url(name: &str) -> String {
+    format!("{API}/zones?name={name}")
+}
+
+fn records_url() -> String {
+    format!("{API}/zones/{ZONE_ID}/records")
+}
+
+fn record_url(record_id: &str) -> String {
+    format!("{API}/zones/{ZONE_ID}/records/{record_id}")
+}
+
+fn list_url() -> String {
+    format!("{API}/zones/{ZONE_ID}/records?name={NAME}&type=TXT")
+}
+
+/// An error response of the API.
+fn failure(code: &str, message: &str) -> String {
+    json!({ "code": code, "message": message }).to_string()
+}
+
+/// The API of `__kind__`, as the contract tests script it. The ID of the record that holds a
+/// value is the value itself.
+///
+/// TODO: the requests and the answers of the real API.
+struct __Name__Api;
+
+impl CloudApi for __Name__Api {
+    const KIND: &'static str = "__kind__";
+    const HOST: &'static str = "api.__kind__.example";
+    const SETTINGS: &'static [(&'static str, &'static str)] = &[("api_token", TOKEN)];
+    type Provider = __Name__DnsProvider<ScriptedTransport>;
+
+    fn provider(
+        settings: &str,
+        transport: &ScriptedTransport,
+    ) -> Result<Self::Provider, Box<dyn Error>> {
+        Ok(__Name__DnsProvider::with_transport(
+            toml::from_str(settings)?,
+            transport.clone(),
+        )?)
+    }
+
+    fn first_request() -> (Method, String) {
+        (Method::GET, zones_url("_acme-challenge.example.com"))
+    }
+
+    fn expect_zone(transport: &ScriptedTransport) {
+        transport
+            .expect(
+                Method::GET,
+                &zones_url("_acme-challenge.example.com"),
+                StatusCode::OK,
+                "[]",
+            )
+            .expect(
+                Method::GET,
+                &zones_url("example.com"),
+                StatusCode::OK,
+                json!([{ "id": ZONE_ID, "name": "example.com" }]).to_string(),
+            );
+    }
+
+    fn expect_present(transport: &ScriptedTransport, _: &[&Dns01TxtValue], value: &Dns01TxtValue) {
+        transport.expect(
+            Method::POST,
+            &records_url(),
+            StatusCode::CREATED,
+            json!({ "id": value.as_str() }).to_string(),
+        );
+    }
+
+    fn expect_cleanup(transport: &ScriptedTransport, _: &[&Dns01TxtValue], value: &Dns01TxtValue) {
+        transport.expect(
+            Method::DELETE,
+            &record_url(value.as_str()),
+            StatusCode::NO_CONTENT,
+            "",
+        );
+    }
+
+    fn expect_cleanup_of_deleted(transport: &ScriptedTransport, value: &Dns01TxtValue) {
+        transport.expect(
+            Method::DELETE,
+            &record_url(value.as_str()),
+            StatusCode::NOT_FOUND,
+            failure("not_found", "Record not found"),
+        );
+    }
+
+    fn expect_cleanup_of_unknown(transport: &ScriptedTransport, _: &Dns01TxtValue) {
+        transport.expect(Method::GET, &list_url(), StatusCode::OK, "[]");
+    }
+
+    fn unauthorized() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::UNAUTHORIZED,
+            body: failure("unauthorized", "Invalid API token"),
+            message: "unauthorized: Invalid API token",
+        }
+    }
+
+    fn rate_limited() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: failure("rate_limited", "Too many requests"),
+            message: "rate_limited: Too many requests",
+        }
+    }
+
+    fn unavailable() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: failure("unavailable", "Service unavailable"),
+            message: "unavailable: Service unavailable",
+        }
+    }
+}
+
+contract_tests!(__Name__Api);
+
+// TODO: test what the contract leaves out, such as each request body of the real API.
+#[tokio::test]
+async fn presenting_creates_a_txt_record_with_the_token() -> TestResult {
+    let (value, _) = values();
+    let transport = ScriptedTransport::default();
+    __Name__Api::expect_zone(&transport);
+    __Name__Api::expect_present(&transport, &[], &value);
+    let provider = __Name__Api::provider(&format!("api_token = \"{TOKEN}\""), &transport)?;
+
+    provider.present(&challenge_name()?, &value).await?;
+
+    let requests = transport.recorded();
+    let create = requests.last().ok_or("no request was sent")?;
+    let body: Value = serde_json::from_slice(&create.body)?;
+    assert_eq!(
+        body,
+        json!({ "type": "TXT", "name": NAME, "content": value.as_str(), "ttl": 120 })
+    );
+    assert_eq!(create.headers["content-type"], "application/json");
+    for request in &requests {
+        assert_eq!(request.headers["authorization"], format!("Bearer {TOKEN}"));
+    }
+    Ok(())
+}
