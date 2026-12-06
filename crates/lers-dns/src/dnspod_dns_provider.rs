@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
-use std::fmt::{self, Debug, Formatter};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request, Response};
+use http::{Method, Request, Response};
 use lers_http::{HttpTransport, ReqwestTransport};
 use lers_proto::{Dns01TxtValue, Fqdn};
 use secrecy::{ExposeSecret, SecretString};
@@ -13,16 +12,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
-use crate::cloud_api::{self, Backoff, send};
-use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
+use crate::cloud_api::{self, json_body, sensitive_header};
+use crate::cloud_settings::{self, check_header_value, check_host_name, check_not_empty};
+use crate::cloud_vendor::{self, CloudVendor, ConfigurableVendor, ZoneMatch};
 use crate::config_error::ConfigError;
-use crate::crud_provider::{CrudProvider, CrudVendor, TxtRecord};
-use crate::dns_error::DnsError;
+use crate::crud_provider::{self, CrudProvider, CrudVendor, TxtRecord};
 use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
-use crate::provider_delegation::delegate_dns_provider;
-use crate::provider_options::ProviderOptions;
-use crate::provider_registry::ConfigurableProvider;
 use crate::record_name_style::RecordNameStyle;
 use crate::request_signing::{CanonicalRequest, sha256_hex};
 use crate::tc3_signer;
@@ -38,10 +34,6 @@ const SERVICE: &str = "dnspod";
 const API_VERSION: &str = "2021-03-23";
 /// Content type of every request.
 const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
-/// Default TTL of the TXT records, in seconds; the smallest TTL of the free plan.
-const DEFAULT_TTL: u32 = 600;
-/// Default timeout for a single API request, in seconds.
-const DEFAULT_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(30).unwrap();
 /// Domains or records requested per page when listing; the largest page size the API allows.
 const PAGE_SIZE: usize = 3000;
 /// Pages listed at most.
@@ -89,7 +81,7 @@ pub struct DnspodDnsConfig {
     #[serde(default = "default_ttl")]
     pub ttl: u32,
     /// Timeout for a single API request, in seconds.
-    #[serde(default = "default_timeout_secs")]
+    #[serde(default = "cloud_settings::default_timeout_secs")]
     pub timeout_secs: NonZeroU64,
     /// Maximum time, in seconds, to wait until every authoritative name server of the zone serves
     /// the record: the provider's [`Propagation::timeout`](crate::Propagation::timeout); 120 if
@@ -102,12 +94,9 @@ fn default_endpoint() -> String {
     DEFAULT_ENDPOINT.to_owned()
 }
 
+/// Default TTL of the TXT records, in seconds; the smallest TTL of the free plan.
 fn default_ttl() -> u32 {
-    DEFAULT_TTL
-}
-
-fn default_timeout_secs() -> NonZeroU64 {
-    DEFAULT_TIMEOUT_SECS
+    600
 }
 
 /// Provider that publishes TXT records through the DNSPod API of Tencent Cloud (API 3.0).
@@ -119,71 +108,62 @@ fn default_timeout_secs() -> NonZeroU64 {
 ///
 /// A new record can take about 30 seconds to appear in the record list, so cleanup deletes a
 /// record that this instance created by the ID returned at creation.
-pub struct DnspodDnsProvider<T: HttpTransport = ReqwestTransport> {
-    engine: CrudProvider<Dnspod<T>>,
-}
+///
+/// `new` builds the provider from a [`DnspodDnsConfig`]; `with_transport` does too, with
+/// another [`HttpTransport`].
+pub type DnspodDnsProvider<T = ReqwestTransport> = CrudProvider<Dnspod<T>>;
 
 /// The requests of the DNSPod API.
-struct Dnspod<T> {
+pub struct Dnspod<T> {
     config: DnspodDnsConfig,
     transport: T,
 }
 
 /// A domain of the account.
 #[derive(Clone, Debug)]
-struct Domain {
+pub struct Domain {
     name: String,
     id: u64,
 }
 
-impl DnspodDnsProvider {
-    /// Creates a provider that connects with a [`ReqwestTransport`], through the proxy of
-    /// `options` if it names one.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request, and
-    /// [`DnsError::Transport`] if the transport cannot be set up.
-    pub fn new(config: DnspodDnsConfig, options: &ProviderOptions) -> Result<Self, DnsError> {
-        let timeout = Duration::from_secs(config.timeout_secs.get());
-        let transport = cloud_api::default_transport(KIND, timeout, options)?;
-        Self::with_transport(config, transport)
-    }
-}
+impl<T: HttpTransport> ConfigurableVendor for Dnspod<T> {
+    const DESCRIPTION: &'static str =
+        "DNSPod (Tencent Cloud): manages TXT records through API 3.0 with a SecretId and SecretKey";
+    const ALIASES: &'static [&'static str] = &["tencentcloud"];
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required(
+            "secret_id",
+            "SecretId of a Tencent Cloud API key with the QcloudDNSPodFullAccess policy",
+        )
+        .secret(),
+        FieldSpec::required("secret_key", "SecretKey that belongs to secret_id").secret(),
+        FieldSpec::optional("token", "Token of temporary credentials").secret(),
+        FieldSpec::optional(
+            "endpoint",
+            "Host name of the API; dnspod.intl.tencentcloudapi.com for the international site",
+        )
+        .with_default(DEFAULT_ENDPOINT),
+        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("600"),
+        cloud_settings::TIMEOUT_SECS,
+        crud_provider::PROPAGATION_TIMEOUT_SECS,
+    ];
+    type Config = DnspodDnsConfig;
+    type Transport = T;
 
-impl<T: HttpTransport> DnspodDnsProvider<T> {
-    /// Creates a provider that sends its requests through `transport`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request.
-    pub fn with_transport(config: DnspodDnsConfig, transport: T) -> Result<Self, DnsError> {
-        if !is_header_token(config.secret_id.expose_secret()) {
-            return Err(invalid_config(
-                "secret_id",
-                "must be visible ASCII characters without spaces",
-            ));
-        }
-        if config.secret_key.expose_secret().is_empty() {
-            return Err(invalid_config("secret_key", "must not be empty"));
-        }
-        if let Some(token) = &config.token
-            && !is_header_token(token.expose_secret())
-        {
-            return Err(invalid_config(
-                "token",
-                "must be visible ASCII characters without spaces",
-            ));
-        }
-        if !is_host_name(&config.endpoint) {
-            return Err(invalid_config(
-                "endpoint",
-                "must be a host name such as `dnspod.tencentcloudapi.com`",
-            ));
-        }
-        Ok(Self {
-            engine: CrudProvider::new(Dnspod { config, transport }),
-        })
+    fn new(config: DnspodDnsConfig, transport: T) -> Result<Self, ConfigError> {
+        check_header_value("secret_id", Some(&config.secret_id))?;
+        check_not_empty("secret_key", &config.secret_key)?;
+        check_header_value("token", config.token.as_ref())?;
+        check_host_name("endpoint", &config.endpoint, DEFAULT_ENDPOINT)?;
+        Ok(Self { config, transport })
+    }
+
+    fn config(&self) -> &DnspodDnsConfig {
+        &self.config
+    }
+
+    fn request_timeout(config: &DnspodDnsConfig) -> Duration {
+        Duration::from_secs(config.timeout_secs.get())
     }
 }
 
@@ -323,81 +303,20 @@ impl<T: HttpTransport> Dnspod<T> {
         action: &str,
         body: &impl Serialize,
     ) -> Result<R, VendorError> {
-        let body = serde_json::to_vec(body).map_err(|error| {
-            VendorError::Dns(DnsError::Provider {
-                provider: KIND.to_owned(),
-                message: format!("cannot encode the request body: {error}"),
-            })
-        })?;
-        let mut backoff = Backoff::default();
-        loop {
-            let request = signed_request(
-                &self.config,
-                action,
-                body.clone(),
-                OffsetDateTime::now_utc(),
-            )?;
-            match send(&self.transport, request)
-                .await
-                .and_then(|response| parse_response(&response))
-            {
-                Err(error) => {
-                    backoff
-                        .retry_after(error, VendorError::is_retryable)
-                        .await?;
-                }
-                result => return result,
-            }
-        }
-    }
-}
-
-impl<T: HttpTransport> Debug for DnspodDnsProvider<T> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("DnspodDnsProvider")
-            .field("config", &self.engine.vendor().config)
-            .finish_non_exhaustive()
-    }
-}
-
-delegate_dns_provider!(DnspodDnsProvider);
-
-impl ConfigurableProvider for DnspodDnsProvider {
-    const KIND: &'static str = KIND;
-    const DESCRIPTION: &'static str =
-        "DNSPod (Tencent Cloud): manages TXT records through API 3.0 with a SecretId and SecretKey";
-    const ALIASES: &'static [&'static str] = &["tencentcloud"];
-    const FIELDS: &'static [FieldSpec] = &[
-        FieldSpec::required(
-            "secret_id",
-            "SecretId of a Tencent Cloud API key with the QcloudDNSPodFullAccess policy",
+        let body = json_body(KIND, body)?;
+        cloud_api::call(
+            &self.transport,
+            || {
+                signed_request(
+                    &self.config,
+                    action,
+                    body.clone(),
+                    OffsetDateTime::now_utc(),
+                )
+            },
+            parse_response,
         )
-        .secret(),
-        FieldSpec::required("secret_key", "SecretKey that belongs to secret_id").secret(),
-        FieldSpec::optional("token", "Token of temporary credentials").secret(),
-        FieldSpec::optional(
-            "endpoint",
-            "Host name of the API; dnspod.intl.tencentcloudapi.com for the international site",
-        )
-        .with_default(DEFAULT_ENDPOINT),
-        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("600"),
-        FieldSpec::optional(
-            "timeout_secs",
-            "Timeout for a single API request, in seconds",
-        )
-        .with_default("30"),
-        FieldSpec::optional(
-            "propagation_timeout_secs",
-            "Maximum time, in seconds, to wait until every authoritative name server of the \
-             zone serves the record",
-        )
-        .with_default("120"),
-    ];
-    type Config = DnspodDnsConfig;
-
-    fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
-        Self::new(config, options)
+        .await
     }
 }
 
@@ -417,15 +336,13 @@ fn signed_request(
         ("x-tc-action", signed_action.as_str()),
     ]);
     let canonical = CanonicalRequest::new(&Method::POST, "/", "", &headers, &sha256_hex(&body));
-    let mut authorization = HeaderValue::from_str(&tc3_signer::authorization(
+    let authorization = sensitive_header(&tc3_signer::authorization(
         config.secret_id.expose_secret(),
         config.secret_key.expose_secret(),
         SERVICE,
         now,
         &canonical,
-    ))
-    .map_err(http::Error::from)?;
-    authorization.set_sensitive(true);
+    ))?;
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(format!("https://{}/", config.endpoint))
@@ -437,9 +354,7 @@ fn signed_request(
         .header("x-tc-version", API_VERSION)
         .header("x-tc-language", "en-US");
     if let Some(token) = &config.token {
-        let mut token = HeaderValue::from_str(token.expose_secret()).map_err(http::Error::from)?;
-        token.set_sensitive(true);
-        builder = builder.header("x-tc-token", token);
+        builder = builder.header("x-tc-token", sensitive_header(token.expose_secret())?);
     }
     Ok(builder.body(body)?)
 }
@@ -595,29 +510,6 @@ fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R
         .map_err(|error| unexpected(&format!("unexpected response: {error}")))
 }
 
-/// Whether `value` can be the value of a header without changes.
-fn is_header_token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-/// Whether `value` is a host name.
-fn is_host_name(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-}
-
-fn invalid_config(key: &str, message: &str) -> DnsError {
-    DnsError::InvalidConfig {
-        kind: KIND.to_owned(),
-        source: Box::new(ConfigError::Invalid {
-            key: key.to_owned(),
-            message: message.to_owned(),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,8 +522,8 @@ mod tests {
             secret_key: SecretString::from("Gu5t9xGARNpq86cd98joQYCN3EXAMPLE"),
             token: Some(SecretString::from("temporary-token")),
             endpoint: default_endpoint(),
-            ttl: DEFAULT_TTL,
-            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            ttl: default_ttl(),
+            timeout_secs: cloud_settings::default_timeout_secs(),
             propagation_timeout_secs: None,
         };
         let now = OffsetDateTime::from_unix_timestamp(1_551_113_065).expect("valid timestamp");

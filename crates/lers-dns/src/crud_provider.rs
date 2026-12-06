@@ -1,22 +1,37 @@
 //! The engine of the providers whose API keeps each TXT value of a name in a record of its own.
 
+use std::fmt::{self, Debug, Formatter};
+
+use lers_http::ReqwestTransport;
 use lers_proto::{Dns01TxtValue, Fqdn};
 
 use crate::cloud_api::txt_matches;
-use crate::cloud_vendor::CloudVendor;
+use crate::cloud_vendor::{self, CloudVendor, ConfigurableVendor};
 use crate::created_records::CreatedRecords;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
+use crate::provider_options::ProviderOptions;
+use crate::provider_registry::ConfigurableProvider;
 use crate::vendor_error::{VendorError, VendorErrorKind};
 use crate::zone_cache::ZoneCache;
+
+/// The `propagation_timeout_secs` setting of the providers on this engine, which wait only until
+/// the authoritative name servers serve a new record.
+pub(crate) const PROPAGATION_TIMEOUT_SECS: FieldSpec = FieldSpec::optional(
+    "propagation_timeout_secs",
+    "Maximum time, in seconds, to wait until every authoritative name server of the zone serves \
+     the record",
+)
+.with_default("120");
 
 /// The requests of an API that keeps each TXT value of a name in a record of its own, which it
 /// creates and deletes one at a time.
 ///
 /// The requests name a record twice: `fqdn` is its full name, and `name` is that name as the API
 /// writes it, in the [`RECORD_NAME_STYLE`](CloudVendor::RECORD_NAME_STYLE) of the vendor.
-pub(crate) trait CrudVendor: CloudVendor {
+pub trait CrudVendor: CloudVendor {
     /// The vendor's handle of a record, such as its ID.
     type Record: Send + Sync;
 
@@ -51,14 +66,16 @@ pub(crate) trait CrudVendor: CloudVendor {
 
 /// A TXT record, as the vendor lists it.
 #[derive(Debug)]
-pub(crate) struct TxtRecord<R> {
+pub struct TxtRecord<R> {
     /// The vendor's handle of the record.
     pub(crate) record: R,
     /// The text of the record as the vendor reports it, in double quotes or not.
     pub(crate) content: String,
 }
 
-/// Provider that publishes TXT records through a [`CrudVendor`].
+/// The engine of the providers whose API keeps each TXT value of a name in a record of its own,
+/// which it creates and deletes one at a time. Such a provider, like `CloudflareDnsProvider`, is
+/// an alias of this type over the vendor that sends its requests.
 ///
 /// Presenting a value finds the zone of the record name, which is kept for a while, and creates
 /// a record that holds the value; a record that exists already counts as created. The handle of
@@ -67,26 +84,46 @@ pub(crate) struct TxtRecord<R> {
 /// restart, cleanup lists the records of the name and deletes those that hold its value. A
 /// record that is gone already counts as deleted, so cleanup can run again. When the vendor
 /// answers a creation or a listing with not found, the next request looks the zone up again.
-#[derive(Debug)]
-pub(crate) struct CrudProvider<V: CrudVendor> {
+///
+/// Present with any provider on this engine, such as `provider-cloudflare`.
+pub struct CrudProvider<V: CrudVendor> {
     vendor: V,
     zones: ZoneCache<V::Zone>,
     created: CreatedRecords<(V::Zone, V::Record)>,
 }
 
+impl<V: CrudVendor + ConfigurableVendor> CrudProvider<V> {
+    /// Creates a provider that sends its requests through `transport`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request.
+    pub fn with_transport(config: V::Config, transport: V::Transport) -> Result<Self, DnsError> {
+        cloud_vendor::build(config, transport).map(Self::from_vendor)
+    }
+}
+
+impl<V: CrudVendor + ConfigurableVendor<Transport = ReqwestTransport>> CrudProvider<V> {
+    /// Creates a provider that connects with a [`ReqwestTransport`], through the proxy of
+    /// `options` if it names one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request, and
+    /// [`DnsError::Transport`] if the transport cannot be set up.
+    pub fn new(config: V::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
+        cloud_vendor::connect(config, options).map(Self::from_vendor)
+    }
+}
+
 impl<V: CrudVendor> CrudProvider<V> {
     /// Creates a provider that sends its requests through `vendor`.
-    pub(crate) fn new(vendor: V) -> Self {
+    pub(crate) fn from_vendor(vendor: V) -> Self {
         Self {
             vendor,
             zones: ZoneCache::default(),
             created: CreatedRecords::default(),
         }
-    }
-
-    /// Returns the vendor.
-    pub(crate) fn vendor(&self) -> &V {
-        &self.vendor
     }
 
     /// Creates a TXT record that holds `value`.
@@ -157,6 +194,32 @@ impl<V: CrudVendor> DnsProvider for CrudProvider<V> {
         self.remove(fqdn, value)
             .await
             .map_err(|error| error.into_dns_error(V::KIND))
+    }
+}
+
+impl<V> ConfigurableProvider for CrudProvider<V>
+where
+    V: CrudVendor + ConfigurableVendor<Transport = ReqwestTransport> + 'static,
+{
+    const KIND: &'static str = V::KIND;
+    const DESCRIPTION: &'static str = V::DESCRIPTION;
+    const ALIASES: &'static [&'static str] = V::ALIASES;
+    const FIELDS: &'static [FieldSpec] = V::FIELDS;
+    type Config = V::Config;
+
+    fn from_config(config: V::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
+        Self::new(config, options)
+    }
+}
+
+/// Shows the provider kind and the configuration, whose credentials stay hidden.
+impl<V: CrudVendor + ConfigurableVendor> Debug for CrudProvider<V> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CrudProvider")
+            .field("kind", &V::KIND)
+            .field("config", self.vendor.config())
+            .finish_non_exhaustive()
     }
 }
 
@@ -318,11 +381,11 @@ mod tests {
 
     /// Takes the calls that `provider`'s vendor received so far.
     fn calls(provider: &CrudProvider<FakeVendor>) -> Vec<String> {
-        std::mem::take(&mut provider.vendor().account().calls)
+        std::mem::take(&mut provider.vendor.account().calls)
     }
 
     fn contents(provider: &CrudProvider<FakeVendor>) -> Vec<String> {
-        let account = provider.vendor().account();
+        let account = provider.vendor.account();
         account
             .records
             .values()
@@ -332,7 +395,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_values_of_one_name_share_one_zone_lookup() {
-        let provider = CrudProvider::new(FakeVendor::with_zones(&["example.com"]));
+        let provider = CrudProvider::from_vendor(FakeVendor::with_zones(&["example.com"]));
         let name = fqdn("_acme-challenge.example.com");
         let (first, second) = values();
 
@@ -355,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn records_at_the_apex_use_the_apex_marker() {
-        let provider = CrudProvider::new(FakeVendor::with_zones(&["example.com"]));
+        let provider = CrudProvider::from_vendor(FakeVendor::with_zones(&["example.com"]));
         let (value, _) = values();
 
         provider
@@ -384,7 +447,7 @@ mod tests {
             );
             vendor.account().records.insert(id, record);
         }
-        let provider = CrudProvider::new(vendor);
+        let provider = CrudProvider::from_vendor(vendor);
 
         provider
             .cleanup(&fqdn("_acme-challenge.example.com"), &ours)
@@ -400,11 +463,11 @@ mod tests {
 
     #[tokio::test]
     async fn existing_records_count_as_created_and_gone_ones_as_deleted() {
-        let provider = CrudProvider::new(FakeVendor::with_zones(&["example.com"]));
+        let provider = CrudProvider::from_vendor(FakeVendor::with_zones(&["example.com"]));
         let name = fqdn("_acme-challenge.example.com");
         let (value, _) = values();
         provider
-            .vendor()
+            .vendor
             .account()
             .failures
             .push_back(("create", VendorErrorKind::Conflict));
@@ -422,7 +485,7 @@ mod tests {
         );
 
         provider.present(&name, &value).await.expect("presents");
-        provider.vendor().account().records.clear();
+        provider.vendor.account().records.clear();
         provider.cleanup(&name, &value).await.expect("cleans up");
         provider
             .cleanup(&name, &value)
@@ -436,12 +499,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_deletion_keeps_the_handle_for_the_next_cleanup() {
-        let provider = CrudProvider::new(FakeVendor::with_zones(&["example.com"]));
+        let provider = CrudProvider::from_vendor(FakeVendor::with_zones(&["example.com"]));
         let name = fqdn("_acme-challenge.example.com");
         let (value, _) = values();
         provider.present(&name, &value).await.expect("presents");
         provider
-            .vendor()
+            .vendor
             .account()
             .failures
             .push_back(("delete", VendorErrorKind::Permanent));
@@ -470,12 +533,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_zone_that_the_vendor_no_longer_knows_is_looked_up_again() {
-        let provider = CrudProvider::new(FakeVendor::with_zones(&["example.com"]));
+        let provider = CrudProvider::from_vendor(FakeVendor::with_zones(&["example.com"]));
         let name = fqdn("_acme-challenge.example.com");
         let (first, second) = values();
         provider.present(&name, &first).await.expect("presents");
         provider
-            .vendor()
+            .vendor
             .account()
             .failures
             .push_back(("create", VendorErrorKind::NotFound));
@@ -500,7 +563,7 @@ mod tests {
         // The same holds for the listing of a cleanup without a handle.
         let unknown = Dns01TxtValue::from_digest(&[3; 32]);
         provider
-            .vendor()
+            .vendor
             .account()
             .failures
             .push_back(("list", VendorErrorKind::NotFound));
@@ -517,7 +580,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn zones_are_looked_up_again_after_a_while() {
-        let provider = CrudProvider::new(FakeVendor::with_zones(&["example.com"]));
+        let provider = CrudProvider::from_vendor(FakeVendor::with_zones(&["example.com"]));
         let name = fqdn("_acme-challenge.example.com");
         let (first, second) = values();
 
@@ -538,7 +601,7 @@ mod tests {
 
     #[tokio::test]
     async fn names_outside_every_zone_are_reported() {
-        let provider = CrudProvider::new(FakeVendor::with_zones(&["example.org"]));
+        let provider = CrudProvider::from_vendor(FakeVendor::with_zones(&["example.org"]));
         let (value, _) = values();
 
         let error = provider

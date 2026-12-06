@@ -55,17 +55,17 @@ impl Archetype {
         match self {
             Self::Crud => &[
                 "_engine-crud",
+                "_json",
                 "_signer-bearer",
                 "_url-encoding",
                 "_url-path",
-                "dep:serde_json",
             ],
             Self::Rrset => &[
                 "_engine-rrset",
+                "_json",
                 "_signer-bearer",
                 "_url-encoding",
                 "_url-path",
-                "dep:serde_json",
             ],
         }
     }
@@ -291,7 +291,7 @@ mod tests {
             assert!(
                 names
                     .render(provider)
-                    .contains("pub struct HetznerDnsProvider")
+                    .contains("pub type HetznerDnsProvider<T = ReqwestTransport>")
             );
             assert!(names.render(tests).contains("contract_tests!(HetznerApi);"));
         }

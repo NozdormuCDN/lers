@@ -1,16 +1,21 @@
 //! The engine of the providers whose API keeps every TXT value of a name in one record set.
 
+use std::fmt::{self, Debug, Formatter};
 use std::hash::Hash;
 use std::time::Duration;
 
+use lers_http::ReqwestTransport;
 use lers_proto::{Dns01TxtValue, Fqdn};
 
 use crate::cloud_api::{Backoff, txt_matches};
-use crate::cloud_vendor::CloudVendor;
+use crate::cloud_vendor::{self, CloudVendor, ConfigurableVendor};
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::keyed_mutex::KeyedMutex;
 use crate::propagation::Propagation;
+use crate::provider_options::ProviderOptions;
+use crate::provider_registry::ConfigurableProvider;
 use crate::vendor_error::{VendorError, VendorErrorKind};
 use crate::zone_cache::ZoneCache;
 
@@ -19,7 +24,7 @@ use crate::zone_cache::ZoneCache;
 ///
 /// The requests name a record set twice: `fqdn` is its full name, and `name` is that name as the
 /// API writes it, in the [`RECORD_NAME_STYLE`](CloudVendor::RECORD_NAME_STYLE) of the vendor.
-pub(crate) trait RrsetVendor: CloudVendor<Zone: Eq + Hash> {
+pub trait RrsetVendor: CloudVendor<Zone: Eq + Hash> {
     /// How often to check whether the vendor has applied a change.
     const CHANGE_POLLING_INTERVAL: Duration;
     /// A change that the vendor has accepted but may not have applied on all of its name servers
@@ -59,7 +64,7 @@ pub(crate) trait RrsetVendor: CloudVendor<Zone: Eq + Hash> {
 
 /// The TXT record set of a name.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TxtRecordSet {
+pub struct TxtRecordSet {
     /// TTL of the records, in seconds.
     pub(crate) ttl: u32,
     /// The values as the vendor lists them, such as in double quotes with escape sequences. The
@@ -109,7 +114,9 @@ impl Edit<'_> {
     }
 }
 
-/// Provider that publishes TXT records through an [`RrsetVendor`].
+/// The engine of the providers whose API keeps every TXT value of a name in one record set,
+/// which it replaces as a whole. Such a provider, like `Route53DnsProvider`, is an alias of this
+/// type over the vendor that sends its requests.
 ///
 /// Presenting or cleaning up a value reads the TXT record set of its name, adds or removes the
 /// value, and has the vendor replace the set as it was read; removing the last value deletes the
@@ -122,27 +129,47 @@ impl Edit<'_> {
 /// request that comes while they still process another for the same zone. When the vendor
 /// applies a change in the background, presenting waits until it has, for at most the
 /// propagation timeout, and fails if it has not.
-#[derive(Debug)]
-pub(crate) struct RrsetProvider<V: RrsetVendor> {
+///
+/// Present with any provider on this engine, such as `provider-route53`.
+pub struct RrsetProvider<V: RrsetVendor> {
     vendor: V,
     zones: ZoneCache<V::Zone>,
     /// Held while a record set of the zone is read and replaced.
     editing: KeyedMutex<V::Zone>,
 }
 
+impl<V: RrsetVendor + ConfigurableVendor> RrsetProvider<V> {
+    /// Creates a provider that sends its requests through `transport`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request.
+    pub fn with_transport(config: V::Config, transport: V::Transport) -> Result<Self, DnsError> {
+        cloud_vendor::build(config, transport).map(Self::from_vendor)
+    }
+}
+
+impl<V: RrsetVendor + ConfigurableVendor<Transport = ReqwestTransport>> RrsetProvider<V> {
+    /// Creates a provider that connects with a [`ReqwestTransport`], through the proxy of
+    /// `options` if it names one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request, and
+    /// [`DnsError::Transport`] if the transport cannot be set up.
+    pub fn new(config: V::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
+        cloud_vendor::connect(config, options).map(Self::from_vendor)
+    }
+}
+
 impl<V: RrsetVendor> RrsetProvider<V> {
     /// Creates a provider that sends its requests through `vendor`.
-    pub(crate) fn new(vendor: V) -> Self {
+    pub(crate) fn from_vendor(vendor: V) -> Self {
         Self {
             vendor,
             zones: ZoneCache::default(),
             editing: KeyedMutex::default(),
         }
-    }
-
-    /// Returns the vendor.
-    pub(crate) fn vendor(&self) -> &V {
-        &self.vendor
     }
 
     /// Adds `value` to the TXT record set of `fqdn`, and waits until the vendor has applied the
@@ -231,6 +258,32 @@ impl<V: RrsetVendor> DnsProvider for RrsetProvider<V> {
         self.remove(fqdn, value)
             .await
             .map_err(|error| error.into_dns_error(V::KIND))
+    }
+}
+
+impl<V> ConfigurableProvider for RrsetProvider<V>
+where
+    V: RrsetVendor + ConfigurableVendor<Transport = ReqwestTransport> + 'static,
+{
+    const KIND: &'static str = V::KIND;
+    const DESCRIPTION: &'static str = V::DESCRIPTION;
+    const ALIASES: &'static [&'static str] = V::ALIASES;
+    const FIELDS: &'static [FieldSpec] = V::FIELDS;
+    type Config = V::Config;
+
+    fn from_config(config: V::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
+        Self::new(config, options)
+    }
+}
+
+/// Shows the provider kind and the configuration, whose credentials stay hidden.
+impl<V: RrsetVendor + ConfigurableVendor> Debug for RrsetProvider<V> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RrsetProvider")
+            .field("kind", &V::KIND)
+            .field("config", self.vendor.config())
+            .finish_non_exhaustive()
     }
 }
 
@@ -405,18 +458,18 @@ mod tests {
     }
 
     fn provider() -> RrsetProvider<FakeVendor> {
-        RrsetProvider::new(FakeVendor::with_zones(&["example.com"]))
+        RrsetProvider::from_vendor(FakeVendor::with_zones(&["example.com"]))
     }
 
     /// Takes the calls that `provider`'s vendor received so far.
     fn calls(provider: &RrsetProvider<FakeVendor>) -> Vec<String> {
-        std::mem::take(&mut provider.vendor().account().calls)
+        std::mem::take(&mut provider.vendor.account().calls)
     }
 
     /// Returns the record set of [`NAME`] in the zone `example.com`.
     fn record_set(provider: &RrsetProvider<FakeVendor>) -> Option<TxtRecordSet> {
         let key = ("example.com".to_owned(), NAME.to_owned());
-        provider.vendor().account().sets.get(&key).cloned()
+        provider.vendor.account().sets.get(&key).cloned()
     }
 
     fn quoted(value: &Dns01TxtValue) -> String {
@@ -477,7 +530,7 @@ mod tests {
             ttl: 300,
             values: vec![ours.as_str().to_owned(), quoted(&theirs)],
         };
-        provider.vendor().account().sets.insert(key, set);
+        provider.vendor.account().sets.insert(key, set);
 
         provider.present(&name, &ours).await.expect("presents");
         provider
@@ -503,7 +556,7 @@ mod tests {
         let name = fqdn(NAME);
         let (first, second) = values();
         provider
-            .vendor()
+            .vendor
             .account()
             .failures
             .push_back(("write", VendorErrorKind::Conflict));
@@ -513,7 +566,7 @@ mod tests {
 
         // Other failures are not retried.
         provider
-            .vendor()
+            .vendor
             .account()
             .failures
             .push_back(("write", VendorErrorKind::Permanent));
@@ -533,7 +586,7 @@ mod tests {
         let provider = provider();
         let name = fqdn(NAME);
         let (value, _) = values();
-        provider.vendor().account().pending_checks = 2;
+        provider.vendor.account().pending_checks = 2;
         let started = Instant::now();
 
         provider.present(&name, &value).await.expect("presents");
@@ -545,7 +598,7 @@ mod tests {
         );
 
         // Cleanup does not wait.
-        provider.vendor().account().pending_checks = 2;
+        provider.vendor.account().pending_checks = 2;
         provider.cleanup(&name, &value).await.expect("cleans up");
         assert_eq!(calls(&provider), [READ, WRITE]);
     }
@@ -554,7 +607,7 @@ mod tests {
     async fn presenting_fails_when_the_change_is_not_applied_in_time() {
         let provider = provider();
         let (value, _) = values();
-        provider.vendor().account().pending_checks = u32::MAX;
+        provider.vendor.account().pending_checks = u32::MAX;
 
         let error = provider
             .present(&fqdn(NAME), &value)
@@ -600,7 +653,7 @@ mod tests {
         let (first, second) = values();
         provider.present(&name, &first).await.expect("presents");
         provider
-            .vendor()
+            .vendor
             .account()
             .failures
             .push_back(("read", VendorErrorKind::NotFound));

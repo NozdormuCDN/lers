@@ -1,9 +1,7 @@
-use std::fmt::{self, Debug, Formatter};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use http::{Method, Request, Response};
+use http::{Method, Response};
 use lers_http::{HttpTransport, ReqwestTransport};
 use lers_proto::{Dns01TxtValue, Fqdn};
 use secrecy::SecretString;
@@ -11,17 +9,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bearer_signer;
-use crate::cloud_api::{self, Backoff, path_segment, query_string, send};
-use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
+use crate::bearer_signer::json_request;
+use crate::cloud_api::{self, json_body, path_segment, query_string};
+use crate::cloud_settings::{self, check_header_value, invalid};
+use crate::cloud_vendor::{self, CloudVendor, ConfigurableVendor, ZoneMatch};
 use crate::config_error::ConfigError;
-use crate::crud_provider::{CrudProvider, CrudVendor, TxtRecord};
-use crate::dns_error::DnsError;
+use crate::crud_provider::{self, CrudProvider, CrudVendor, TxtRecord};
 use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
-use crate::provider_delegation::delegate_dns_provider;
-use crate::provider_options::ProviderOptions;
-use crate::provider_registry::ConfigurableProvider;
 use crate::record_name_style::RecordNameStyle;
 use crate::vendor_error::{VendorError, VendorErrorKind};
 
@@ -29,10 +24,6 @@ use crate::vendor_error::{VendorError, VendorErrorKind};
 const KIND: &str = "cloudflare";
 /// Base URL of Cloudflare API v4.
 const API_BASE: &str = "https://api.cloudflare.com/client/v4";
-/// Default TTL of the TXT records, in seconds.
-const DEFAULT_TTL: u32 = 120;
-/// Default timeout for a single API request, in seconds.
-const DEFAULT_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(30).unwrap();
 /// Error code for a record with the same name, type and content as an existing one.
 const IDENTICAL_RECORD_EXISTS: &str = "81058";
 /// Records requested per page when listing.
@@ -56,7 +47,7 @@ pub struct CloudflareDnsConfig {
     #[serde(default = "default_ttl")]
     pub ttl: u32,
     /// Timeout for a single API request, in seconds.
-    #[serde(default = "default_timeout_secs")]
+    #[serde(default = "cloud_settings::default_timeout_secs")]
     pub timeout_secs: NonZeroU64,
     /// Maximum time, in seconds, to wait until every authoritative name server of the zone serves
     /// the record: the provider's [`Propagation::timeout`](crate::Propagation::timeout); 120 if
@@ -65,12 +56,9 @@ pub struct CloudflareDnsConfig {
     pub propagation_timeout_secs: Option<u64>,
 }
 
+/// Default TTL of the TXT records, in seconds.
 fn default_ttl() -> u32 {
-    DEFAULT_TTL
-}
-
-fn default_timeout_secs() -> NonZeroU64 {
-    DEFAULT_TIMEOUT_SECS
+    120
 }
 
 /// Provider that publishes TXT records through Cloudflare API v4.
@@ -78,56 +66,61 @@ fn default_timeout_secs() -> NonZeroU64 {
 /// Each value is a TXT record of its own, so a name can hold several values at once. Values are
 /// sent in double quotes, as Cloudflare asks for TXT content. Cleanup deletes the record that
 /// holds the value and leaves other values in place.
-pub struct CloudflareDnsProvider<T: HttpTransport = ReqwestTransport> {
-    engine: CrudProvider<Cloudflare<T>>,
-}
+///
+/// `new` builds the provider from a [`CloudflareDnsConfig`]; `with_transport` does too, with
+/// another [`HttpTransport`].
+pub type CloudflareDnsProvider<T = ReqwestTransport> = CrudProvider<Cloudflare<T>>;
 
 /// The requests of Cloudflare API v4.
-struct Cloudflare<T> {
+pub struct Cloudflare<T> {
     config: CloudflareDnsConfig,
     transport: T,
 }
 
-impl CloudflareDnsProvider {
-    /// Creates a provider that connects with a [`ReqwestTransport`], through the proxy of
-    /// `options` if it names one.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DnsError::InvalidConfig`] if the token or the zone ID cannot be used in a
-    /// request, and [`DnsError::Transport`] if the transport cannot be set up.
-    pub fn new(config: CloudflareDnsConfig, options: &ProviderOptions) -> Result<Self, DnsError> {
-        let timeout = Duration::from_secs(config.timeout_secs.get());
-        let transport = cloud_api::default_transport(KIND, timeout, options)?;
-        Self::with_transport(config, transport)
-    }
-}
+impl<T: HttpTransport> ConfigurableVendor for Cloudflare<T> {
+    const DESCRIPTION: &'static str =
+        "Cloudflare: manages TXT records through API v4 with an API token";
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required(
+            "api_token",
+            "API token with the DNS:Edit permission on the zones, and Zone:Read to find a zone \
+             by name",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "zone_id",
+            "ID of the zone that holds the records; found by name when unset",
+        ),
+        FieldSpec::optional(
+            "ttl",
+            "TTL of the TXT records, in seconds; 1 lets Cloudflare choose",
+        )
+        .with_default("120"),
+        cloud_settings::TIMEOUT_SECS,
+        crud_provider::PROPAGATION_TIMEOUT_SECS,
+    ];
+    type Config = CloudflareDnsConfig;
+    type Transport = T;
 
-impl<T: HttpTransport> CloudflareDnsProvider<T> {
-    /// Creates a provider that sends its requests through `transport`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DnsError::InvalidConfig`] if the token or the zone ID cannot be used in a
-    /// request.
-    pub fn with_transport(config: CloudflareDnsConfig, transport: T) -> Result<Self, DnsError> {
-        if !bearer_signer::is_valid_token(&config.api_token) {
-            return Err(invalid_config(
-                "api_token",
-                "must be visible ASCII characters without spaces",
-            ));
-        }
+    fn new(config: CloudflareDnsConfig, transport: T) -> Result<Self, ConfigError> {
+        check_header_value("api_token", Some(&config.api_token))?;
         if let Some(zone_id) = &config.zone_id
             && path_segment(zone_id, "zone ID").is_err()
         {
-            return Err(invalid_config(
+            return Err(invalid(
                 "zone_id",
                 "must consist of letters, digits, `-` and `_`",
             ));
         }
-        Ok(Self {
-            engine: CrudProvider::new(Cloudflare { config, transport }),
-        })
+        Ok(Self { config, transport })
+    }
+
+    fn config(&self) -> &CloudflareDnsConfig {
+        &self.config
+    }
+
+    fn request_timeout(config: &CloudflareDnsConfig) -> Duration {
+        Duration::from_secs(config.timeout_secs.get())
     }
 }
 
@@ -178,12 +171,12 @@ impl<T: HttpTransport> CloudVendor for Cloudflare<T> {
                     }));
                 }
                 _ => {
-                    return Err(VendorError::Dns(DnsError::Provider {
-                        provider: KIND.to_owned(),
-                        message: format!(
+                    return Err(VendorError::provider(
+                        KIND,
+                        format!(
                             "the API token reaches several zones named `{candidate}`; set `zone_id`"
                         ),
-                    }));
+                    ));
                 }
             }
         }
@@ -202,12 +195,15 @@ impl<T: HttpTransport> CrudVendor for Cloudflare<T> {
         name: &str,
         value: &Dns01TxtValue,
     ) -> Result<String, VendorError> {
-        let body = encode(&NewRecord {
-            kind: "TXT",
-            name,
-            content: format!("\"{value}\""),
-            ttl: self.config.ttl,
-        })?;
+        let body = json_body(
+            KIND,
+            &NewRecord {
+                kind: "TXT",
+                name,
+                content: format!("\"{value}\""),
+                ttl: self.config.ttl,
+            },
+        )?;
         let path = format!("/zones/{zone}/dns_records");
         let (created, _) = self
             .call::<Created>(&Method::POST, &path, Some(&body))
@@ -267,89 +263,13 @@ impl<T: HttpTransport> Cloudflare<T> {
         path_and_query: &str,
         body: Option<&[u8]>,
     ) -> Result<(R, Option<ResultInfo>), VendorError> {
-        let mut backoff = Backoff::default();
-        loop {
-            let request = self.request(method, path_and_query, body)?;
-            match send(&self.transport, request)
-                .await
-                .and_then(|response| parse_response(&response))
-            {
-                Err(error) => {
-                    backoff
-                        .retry_after(error, VendorError::is_retryable)
-                        .await?;
-                }
-                result => return result,
-            }
-        }
-    }
-
-    fn request(
-        &self,
-        method: &Method,
-        path_and_query: &str,
-        body: Option<&[u8]>,
-    ) -> Result<Request<Vec<u8>>, VendorError> {
-        let authorization = bearer_signer::authorization(&self.config.api_token)?;
-        let mut builder = Request::builder()
-            .method(method.clone())
-            .uri(format!("{API_BASE}{path_and_query}"))
-            .header(ACCEPT, "application/json")
-            .header(AUTHORIZATION, authorization);
-        if body.is_some() {
-            builder = builder.header(CONTENT_TYPE, "application/json");
-        }
-        Ok(builder.body(body.map(<[u8]>::to_vec).unwrap_or_default())?)
-    }
-}
-
-impl<T: HttpTransport> Debug for CloudflareDnsProvider<T> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("CloudflareDnsProvider")
-            .field("config", &self.engine.vendor().config)
-            .finish_non_exhaustive()
-    }
-}
-
-delegate_dns_provider!(CloudflareDnsProvider);
-
-impl ConfigurableProvider for CloudflareDnsProvider {
-    const KIND: &'static str = KIND;
-    const DESCRIPTION: &'static str =
-        "Cloudflare: manages TXT records through API v4 with an API token";
-    const FIELDS: &'static [FieldSpec] = &[
-        FieldSpec::required(
-            "api_token",
-            "API token with the DNS:Edit permission on the zones, and Zone:Read to find a zone \
-             by name",
+        let uri = format!("{API_BASE}{path_and_query}");
+        cloud_api::call(
+            &self.transport,
+            || json_request(method, &uri, &self.config.api_token, body),
+            parse_response,
         )
-        .secret(),
-        FieldSpec::optional(
-            "zone_id",
-            "ID of the zone that holds the records; found by name when unset",
-        ),
-        FieldSpec::optional(
-            "ttl",
-            "TTL of the TXT records, in seconds; 1 lets Cloudflare choose",
-        )
-        .with_default("120"),
-        FieldSpec::optional(
-            "timeout_secs",
-            "Timeout for a single API request, in seconds",
-        )
-        .with_default("30"),
-        FieldSpec::optional(
-            "propagation_timeout_secs",
-            "Maximum time, in seconds, to wait until every authoritative name server of the \
-             zone serves the record",
-        )
-        .with_default("120"),
-    ];
-    type Config = CloudflareDnsConfig;
-
-    fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
-        Self::new(config, options)
+        .await
     }
 }
 
@@ -455,24 +375,5 @@ fn error_kind(status: u16, code: &str) -> VendorErrorKind {
         VendorErrorKind::NotFound
     } else {
         VendorErrorKind::from_status(status)
-    }
-}
-
-fn encode(body: &impl Serialize) -> Result<Vec<u8>, VendorError> {
-    serde_json::to_vec(body).map_err(|error| {
-        VendorError::Dns(DnsError::Provider {
-            provider: KIND.to_owned(),
-            message: format!("cannot encode the request body: {error}"),
-        })
-    })
-}
-
-fn invalid_config(key: &str, message: &str) -> DnsError {
-    DnsError::InvalidConfig {
-        kind: KIND.to_owned(),
-        source: Box::new(ConfigError::Invalid {
-            key: key.to_owned(),
-            message: message.to_owned(),
-        }),
     }
 }

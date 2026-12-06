@@ -91,7 +91,10 @@ A provider is one module of `lers-dns` that drives one of two record engines: on
 create and delete a TXT record per value, as Cloudflare's does, and one for APIs that replace the
 whole TXT record set of a name, as Route 53's does. The engines find and cache the zone, keep the
 other values of a name, retry rate limits and transient failures, and let cleanup run again. The
-`lers` binary picks up a new provider without a change of its own.
+module holds only what is particular to the API: the configuration, and a vendor type with the
+requests, their authentication and the meaning of the API's errors. The provider type is an alias
+of the engine over that vendor, such as `CrudProvider<Cloudflare<T>>`, and the engine builds it
+from its configuration. The `lers` binary picks up a new provider without a change of its own.
 
 ```sh
 cargo xtask new-provider <KIND> --archetype crud    # or --archetype rrset
