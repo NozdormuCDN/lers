@@ -40,7 +40,9 @@ const DAEMON_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often to look at the daemon's progress.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Serializes the tests, which all answer Pebble's validation requests on the same ports.
+/// Serializes the tests, which all answer Pebble's validation requests on the same ports, when
+/// they run as threads of one process, as `cargo test` runs them. cargo-nextest runs each test in
+/// its own process and serializes them with the `pebble` test group of `.config/nextest.toml`.
 static VALIDATION_PORTS: Mutex<()> = Mutex::new(());
 
 /// Returns the address at which Pebble reaches servers on this host.

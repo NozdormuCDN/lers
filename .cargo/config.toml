@@ -1,0 +1,3 @@
+# `cargo xtask <task>` runs the development checks in crates/xtask; `cargo xtask --help` lists them.
+[alias]
+xtask = "run --package xtask --"

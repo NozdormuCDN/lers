@@ -1,0 +1,27 @@
+# cargo-nextest configuration (https://nexte.st/docs/configuration/). `cargo xtask test`,
+# `cargo xtask check-features` and `cargo xtask pebble` run the tests with cargo-nextest.
+#
+# Nextest runs every test in its own process, so all tests run in parallel unless a test group
+# limits them. In-process locks, such as the one the CLI's Pebble tests hold around the validation
+# ports, have no effect across those processes.
+
+[test-groups]
+# The Pebble end-to-end tests of lers-core and lers-cli share one Pebble container and answer its
+# validation requests on fixed ports of this machine, 5002 for HTTP-01 and 5001 for TLS-ALPN-01,
+# so they run one at a time.
+pebble = { max-threads = 1 }
+
+# Local runs: stop at the first failure and show its output right away.
+[profile.default]
+fail-fast = true
+failure-output = "immediate"
+
+# Overrides of the default profile apply to every profile.
+[[profile.default.overrides]]
+filter = "binary(pebble)"
+test-group = "pebble"
+
+# CI runs: run every test, and show each failure's output as it happens and again at the end.
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"

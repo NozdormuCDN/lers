@@ -1,11 +1,15 @@
-//! End-to-end tests against a real Pebble instance, ignored by default.
+//! End-to-end tests against a real Pebble instance, ignored by default. `cargo xtask pebble`
+//! starts Pebble, runs these tests and those of the CLI and stops Pebble again. By hand:
 //!
 //! ```text
 //! docker compose -f docker-compose.pebble.yml up -d
 //! docker compose -f docker-compose.pebble.yml cp \
 //!     pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
-//! cargo test -p lers-core -p lers-cli --test pebble -- --ignored
+//! cargo nextest run -p lers-core -p lers-cli --test pebble --run-ignored only
 //! ```
+//!
+//! cargo-nextest runs the tests one at a time, as the `pebble` test group of
+//! `.config/nextest.toml` requires.
 //!
 //! Pebble starts with `PEBBLE_WFE_NONCEREJECT=15` and rejects 15% of nonces at random, so these
 //! tests also exercise the `badNonce` re-signing path. Certificates are issued with [`Issuer`],
