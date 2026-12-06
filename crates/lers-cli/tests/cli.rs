@@ -183,6 +183,31 @@ fn dns_list_shows_builtin_providers() {
 }
 
 #[test]
+fn dns_info_shows_the_settings_of_a_kind_or_an_alias() {
+    for meta in ProviderRegistry::with_builtin_providers().providers() {
+        for name in std::iter::once(meta.kind).chain(meta.aliases.iter().copied()) {
+            let run = lers(&["dns", "info", name]);
+            assert!(run.success, "{}", run.stderr);
+            assert!(
+                run.stdout.starts_with(&format!("Kind: {}\n", meta.kind)),
+                "{}",
+                run.stdout
+            );
+            for field in meta.fields {
+                let line = format!("\n  {} (", field.name());
+                assert!(run.stdout.contains(&line), "{}", run.stdout);
+            }
+        }
+    }
+
+    let run = lers(&["dns", "info", "nope"]);
+    assert!(!run.success);
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+    assert!(run.stderr.contains("lers::dns::unknown"), "{}", run.stderr);
+    assert!(run.stderr.contains("lers dns list"), "{}", run.stderr);
+}
+
+#[test]
 fn daemon_check_accepts_the_example_config() {
     let run = lers(&["daemon", "--check", "-c", EXAMPLE_CONFIG]);
     assert!(run.success, "{}", run.stderr);

@@ -54,7 +54,9 @@ renames and Unix signals.
 ## DNS providers
 
 Each DNS provider is a cargo feature of `lers-dns`. Its `all-providers` feature turns on every
-provider, and the `lers` binary is built with it; `lers dns list` shows the providers of a build.
+provider, and the `lers` binary is built with it. `lers dns list` shows the providers of a build
+and the aliases of their kinds, and `lers dns info <KIND>` shows the settings of a kind: which ones
+are required, which hold credentials and what the others default to.
 
 | `kind` | Feature | DNS service | Credentials |
 |---|---|---|---|

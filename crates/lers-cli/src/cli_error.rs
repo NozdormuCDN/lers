@@ -102,6 +102,17 @@ pub(crate) enum CliError {
         help: Option<&'static str>,
     },
 
+    /// `lers dns info` was given a name that is neither a provider kind nor an alias of one.
+    #[error("unknown DNS provider kind `{kind}`")]
+    #[diagnostic(
+        code(lers::dns::unknown),
+        help("run `lers dns list` to see the available provider kinds and their aliases")
+    )]
+    UnknownDnsProvider {
+        /// The name that was given.
+        kind: String,
+    },
+
     /// The resolver that finds where dns-01 records go cannot be set up.
     #[error("cannot set up the DNS resolver for dns-01")]
     #[diagnostic(
