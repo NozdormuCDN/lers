@@ -241,7 +241,7 @@ pub(crate) fn host_record(fqdn: &Fqdn, zone: &Fqdn) -> Option<String> {
 
 /// Checks that an identifier from an API response or from the configuration can go into a URL
 /// path as it is.
-#[cfg(any(feature = "provider-cloudflare", feature = "provider-route53"))]
+#[cfg(feature = "_url-path")]
 pub(crate) fn path_segment<'a>(id: &'a str, what: &str) -> Result<&'a str, CallError> {
     if !id.is_empty()
         && id
@@ -259,11 +259,7 @@ pub(crate) fn path_segment<'a>(id: &'a str, what: &str) -> Result<&'a str, CallE
 
 /// Percent-encodes everything but the unreserved characters of RFC 3986, with uppercase hex
 /// digits, as the request signatures of AWS and Alibaba Cloud require.
-#[cfg(any(
-    feature = "provider-cloudflare",
-    feature = "provider-alidns",
-    feature = "provider-route53"
-))]
+#[cfg(feature = "_url-encoding")]
 pub(crate) fn percent_encode(value: &str) -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(value.len());
@@ -282,11 +278,7 @@ pub(crate) fn percent_encode(value: &str) -> String {
 /// Builds a query string from unencoded pairs: each name and value is percent-encoded, and the
 /// pairs are sorted by name and then by value, which is the canonical order of the signature
 /// schemes as well.
-#[cfg(any(
-    feature = "provider-cloudflare",
-    feature = "provider-alidns",
-    feature = "provider-route53"
-))]
+#[cfg(feature = "_url-encoding")]
 pub(crate) fn query_string(pairs: &[(&str, &str)]) -> String {
     let mut encoded: Vec<(String, String)> = pairs
         .iter()
@@ -347,11 +339,7 @@ mod tests {
         assert_eq!(zone_candidates(&fqdn("com")), Vec::<Fqdn>::new());
     }
 
-    #[cfg(any(
-        feature = "provider-cloudflare",
-        feature = "provider-alidns",
-        feature = "provider-route53"
-    ))]
+    #[cfg(feature = "_url-encoding")]
     #[test]
     fn percent_encoding_keeps_only_unreserved_characters() {
         assert_eq!(
@@ -360,11 +348,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(
-        feature = "provider-cloudflare",
-        feature = "provider-alidns",
-        feature = "provider-route53"
-    ))]
+    #[cfg(feature = "_url-encoding")]
     #[test]
     fn query_strings_are_encoded_and_sorted() {
         assert_eq!(
@@ -397,7 +381,7 @@ mod tests {
         assert_eq!(host_record(&fqdn("example.org"), &zone), None);
     }
 
-    #[cfg(any(feature = "provider-cloudflare", feature = "provider-route53"))]
+    #[cfg(feature = "_url-path")]
     #[test]
     fn path_segments_reject_separators() {
         assert!(path_segment("023e105f4ecef8ad9ca31a8372d0c353", "zone ID").is_ok());

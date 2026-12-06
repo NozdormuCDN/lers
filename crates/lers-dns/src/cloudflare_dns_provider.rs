@@ -3,15 +3,15 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request, Response};
+use http::{Method, Request, Response};
 use lers_http::{HttpTransport, ReqwestTransport};
 use lers_proto::{Dns01TxtValue, Fqdn};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zeroize::Zeroizing;
 
+use crate::bearer_signer;
 use crate::cloud_api::{
     self, Backoff, CallError, path_segment, query_string, send, txt_matches, zone_candidates,
 };
@@ -112,8 +112,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
     /// Returns [`DnsError::InvalidConfig`] if the token or the zone ID cannot be used in a
     /// request.
     pub fn with_transport(config: CloudflareDnsConfig, transport: T) -> Result<Self, DnsError> {
-        let token = config.api_token.expose_secret();
-        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        if !bearer_signer::is_valid_token(&config.api_token) {
             return Err(invalid_config(
                 "api_token",
                 "must be visible ASCII characters without spaces",
@@ -282,9 +281,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
         path_and_query: &str,
         body: Option<&[u8]>,
     ) -> Result<Request<Vec<u8>>, CallError> {
-        let bearer = Zeroizing::new(format!("Bearer {}", self.config.api_token.expose_secret()));
-        let mut authorization = HeaderValue::from_str(&bearer).map_err(http::Error::from)?;
-        authorization.set_sensitive(true);
+        let authorization = bearer_signer::authorization(&self.config.api_token)?;
         let mut builder = Request::builder()
             .method(method.clone())
             .uri(format!("{API_BASE}{path_and_query}"))

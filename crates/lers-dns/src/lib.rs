@@ -15,27 +15,20 @@
 //! This crate never reads process environment variables: every instance receives its credentials
 //! through an explicit `Config` struct.
 
-#[cfg(feature = "provider-alidns")]
+#[cfg(feature = "_signer-acs3")]
 mod acs3_signer;
 #[cfg(feature = "provider-alidns")]
 mod alibaba_dns_provider;
-#[cfg(any(
-    feature = "provider-cloudflare",
-    feature = "provider-alidns",
-    feature = "provider-dnspod",
-    feature = "provider-route53"
-))]
+#[cfg(feature = "_signer-bearer")]
+mod bearer_signer;
+#[cfg(feature = "_cloud-api")]
 mod cloud_api;
 #[cfg(feature = "provider-cloudflare")]
 mod cloudflare_dns_provider;
 mod concurrency_policy;
 mod config_deserializer;
 mod config_error;
-#[cfg(any(
-    feature = "provider-cloudflare",
-    feature = "provider-alidns",
-    feature = "provider-dnspod"
-))]
+#[cfg(feature = "_engine-crud")]
 mod created_records;
 mod dns_error;
 mod dns_provider;
@@ -50,17 +43,13 @@ mod propagation;
 mod provider_config;
 mod provider_options;
 mod provider_registry;
-#[cfg(any(
-    feature = "provider-alidns",
-    feature = "provider-dnspod",
-    feature = "provider-route53"
-))]
+#[cfg(feature = "_signing")]
 mod request_signing;
 #[cfg(feature = "provider-route53")]
 mod route53_dns_provider;
-#[cfg(feature = "provider-route53")]
+#[cfg(feature = "_signer-sigv4")]
 mod sigv4_signer;
-#[cfg(feature = "provider-dnspod")]
+#[cfg(feature = "_signer-tc3")]
 mod tc3_signer;
 mod txt_record_status;
 mod zone_locator;
