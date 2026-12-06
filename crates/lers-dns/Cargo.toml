@@ -117,5 +117,10 @@ required-features = ["provider-dnspod"]
 name = "route53"
 required-features = ["provider-route53"]
 
+# Every cloud provider in the registry, whichever are compiled in.
+[[test]]
+name = "proxy"
+required-features = ["_cloud-api"]
+
 [lints]
 workspace = true

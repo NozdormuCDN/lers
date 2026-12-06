@@ -110,6 +110,8 @@ alone. The contract tests in `crates/lers-dns/tests/support/contract.rs` check w
 provider does: it builds from its settings, with credentials read from files and kept out of its
 `Debug` output; it sends its requests through the configured proxy; it keeps two values of one
 name; it cleans up a record that is gone; and it retries or reports API errors by their kind.
+`crates/lers-dns/tests/proxy.rs` also builds every cloud provider in the registry from its required
+settings alone, a new one included, and checks that its requests go through the proxy.
 
 ## Security baseline
 
