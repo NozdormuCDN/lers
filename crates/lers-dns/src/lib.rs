@@ -17,8 +17,6 @@
 
 #[cfg(feature = "_signer-acs3")]
 mod acs3_signer;
-#[cfg(feature = "provider-alidns")]
-mod alibaba_dns_provider;
 #[cfg(feature = "_signer-bearer")]
 mod bearer_signer;
 #[cfg(feature = "_cloud-api")]
@@ -27,8 +25,6 @@ mod cloud_api;
 mod cloud_settings;
 #[cfg(feature = "_engine")]
 mod cloud_vendor;
-#[cfg(feature = "provider-cloudflare")]
-mod cloudflare_dns_provider;
 mod concurrency_policy;
 mod config_deserializer;
 mod config_error;
@@ -38,16 +34,22 @@ mod created_records;
 mod crud_provider;
 mod dns_error;
 mod dns_provider;
+#[cfg(feature = "provider-alidns")]
+mod dns_provider_alibaba;
+#[cfg(feature = "provider-cloudflare")]
+mod dns_provider_cloudflare;
 #[cfg(feature = "provider-dnspod")]
-mod dnspod_dns_provider;
-mod dyn_dns_provider;
+mod dns_provider_dnspod;
 #[cfg(feature = "provider-exec")]
-mod exec_dns_provider;
+mod dns_provider_exec;
+#[cfg(feature = "provider-memory")]
+mod dns_provider_memory;
+#[cfg(feature = "provider-route53")]
+mod dns_provider_route53;
+mod dyn_dns_provider;
 mod field_spec;
 #[cfg(feature = "_engine-rrset")]
 mod keyed_mutex;
-#[cfg(feature = "provider-memory")]
-mod memory_dns_provider;
 mod plugin_registration;
 mod propagation;
 mod provider_config;
@@ -57,8 +59,6 @@ mod provider_registry;
 mod record_name_style;
 #[cfg(feature = "_signing")]
 mod request_signing;
-#[cfg(feature = "provider-route53")]
-mod route53_dns_provider;
 #[cfg(feature = "_engine-rrset")]
 mod rrset_provider;
 #[cfg(feature = "_signer-sigv4")]
@@ -95,10 +95,10 @@ pub use zone_locator::ZoneLocator;
 // its `Config` type. Each line re-exports both types and registers the provider in
 // `ProviderRegistry::with_builtin_providers`; see `plugin_registration`.
 plugin_registration::register_plugins! {
-    "provider-alidns" => alibaba_dns_provider::{AlibabaDnsProvider, AlibabaDnsConfig},
-    "provider-cloudflare" => cloudflare_dns_provider::{CloudflareDnsProvider, CloudflareDnsConfig},
-    "provider-dnspod" => dnspod_dns_provider::{DnspodDnsProvider, DnspodDnsConfig},
-    "provider-exec" => exec_dns_provider::{ExecDnsProvider, ExecDnsConfig},
-    "provider-memory" => memory_dns_provider::{MemoryDnsProvider, MemoryDnsConfig},
-    "provider-route53" => route53_dns_provider::{Route53DnsProvider, Route53DnsConfig},
+    "provider-alidns" => dns_provider_alibaba::{AlibabaDnsProvider, AlibabaDnsConfig},
+    "provider-cloudflare" => dns_provider_cloudflare::{CloudflareDnsProvider, CloudflareDnsConfig},
+    "provider-dnspod" => dns_provider_dnspod::{DnspodDnsProvider, DnspodDnsConfig},
+    "provider-exec" => dns_provider_exec::{ExecDnsProvider, ExecDnsConfig},
+    "provider-memory" => dns_provider_memory::{MemoryDnsProvider, MemoryDnsConfig},
+    "provider-route53" => dns_provider_route53::{Route53DnsProvider, Route53DnsConfig},
 }

@@ -299,7 +299,7 @@ fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R
 /// Returns what an error response means.
 ///
 /// TODO: the error codes of the real API, where they say more than the status does, as in
-/// `route53_dns_provider.rs`.
+/// `dns_provider_route53.rs`.
 fn error_kind(status: u16) -> VendorErrorKind {
     match status {
         404 => VendorErrorKind::NotFound,

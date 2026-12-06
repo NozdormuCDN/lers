@@ -79,7 +79,7 @@ struct Names {
     /// The prefix of the type names: the words of the kind name, each capitalized, such as
     /// `ExampleVendor` in `ExampleVendorDnsProvider`.
     type_prefix: String,
-    /// The module of the provider, such as `example_vendor_dns_provider`.
+    /// The module of the provider, such as `dns_provider_example_vendor`.
     module: String,
     /// The feature that compiles the provider, such as `provider-example_vendor`.
     feature: String,
@@ -111,7 +111,7 @@ impl Names {
         Ok(Self {
             kind: kind.to_owned(),
             type_prefix,
-            module: format!("{kind}_dns_provider"),
+            module: format!("dns_provider_{kind}"),
             feature: format!("{PROVIDER_FEATURE_PREFIX}{kind}"),
         })
     }
@@ -252,7 +252,7 @@ mod tests {
             Names {
                 kind: "hetzner".to_owned(),
                 type_prefix: "Hetzner".to_owned(),
-                module: "hetzner_dns_provider".to_owned(),
+                module: "dns_provider_hetzner".to_owned(),
                 feature: "provider-hetzner".to_owned(),
             }
         );
@@ -260,14 +260,14 @@ mod tests {
         assert_eq!(names("ns1").test_path(), "crates/lers-dns/tests/ns1.rs");
         assert_eq!(
             names("ns1").provider_path(),
-            "crates/lers-dns/src/ns1_dns_provider.rs"
+            "crates/lers-dns/src/dns_provider_ns1.rs"
         );
         assert_eq!(
             names("example_vendor"),
             Names {
                 kind: "example_vendor".to_owned(),
                 type_prefix: "ExampleVendor".to_owned(),
-                module: "example_vendor_dns_provider".to_owned(),
+                module: "dns_provider_example_vendor".to_owned(),
                 feature: "provider-example_vendor".to_owned(),
             }
         );
@@ -333,9 +333,9 @@ mod tests {
             "provider-hetzner = [\n  \"_engine-rrset\",\n",
             "\n  \"provider-hetzner\",\n",
             "[[test]]\nname = \"hetzner\"\nrequired-features = [\"provider-hetzner\"]\n",
-            "#[cfg(feature = \"provider-hetzner\")]\nmod hetzner_dns_provider;\n",
+            "#[cfg(feature = \"provider-hetzner\")]\nmod dns_provider_hetzner;\n",
             "\"provider-hetzner\" => \
-             hetzner_dns_provider::{HetznerDnsProvider, HetznerDnsConfig},\n",
+             dns_provider_hetzner::{HetznerDnsProvider, HetznerDnsConfig},\n",
             "| `hetzner` | `provider-hetzner` | TODO | TODO |\n",
         ] {
             assert!(text.contains(line), "{line}\n---\n{text}");

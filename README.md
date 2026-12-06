@@ -100,7 +100,7 @@ from its configuration. The `lers` binary picks up a new provider without a chan
 cargo xtask new-provider <KIND> --archetype crud    # or --archetype rrset
 ```
 
-writes `crates/lers-dns/src/<KIND>_dns_provider.rs` and `crates/lers-dns/tests/<KIND>.rs`, which
+writes `crates/lers-dns/src/dns_provider_<KIND>.rs` and `crates/lers-dns/tests/<KIND>.rs`, which
 pass the shared contract tests against a made-up JSON API from the start. `<KIND>` is the name that
 configurations use: lowercase letters and digits, with words joined by `_`, such as
 `example_vendor`, whose types are `ExampleVendorDnsProvider` and `ExampleVendorDnsConfig`. It then

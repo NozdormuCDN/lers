@@ -65,7 +65,7 @@ enum Task {
     },
     /// Start a new DNS provider of lers-dns, with its contract tests
     ///
-    /// Writes `crates/lers-dns/src/<KIND>_dns_provider.rs` and `crates/lers-dns/tests/<KIND>.rs`,
+    /// Writes `crates/lers-dns/src/dns_provider_<KIND>.rs` and `crates/lers-dns/tests/<KIND>.rs`,
     /// which work against a made-up JSON API until the real one replaces it, and prints the lines
     /// that compile and register the provider.
     NewProvider {

@@ -1,7 +1,7 @@
 /// Declares the built-in providers, one line each:
 ///
 /// ```text
-/// "provider-cloudflare" => cloudflare_dns_provider::{CloudflareDnsProvider, CloudflareDnsConfig},
+/// "provider-cloudflare" => dns_provider_cloudflare::{CloudflareDnsProvider, CloudflareDnsConfig},
 /// ```
 ///
 /// Each line names the Cargo feature that compiles the provider, the module that defines it, its
