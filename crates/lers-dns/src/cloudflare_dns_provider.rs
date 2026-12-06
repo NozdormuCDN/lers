@@ -19,6 +19,7 @@ use crate::config_error::ConfigError;
 use crate::created_records::CreatedRecords;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
@@ -337,6 +338,34 @@ impl ConfigurableProvider for CloudflareDnsProvider {
     const KIND: &'static str = KIND;
     const DESCRIPTION: &'static str =
         "Cloudflare: manages TXT records through API v4 with an API token";
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required(
+            "api_token",
+            "API token with the DNS:Edit permission on the zones, and Zone:Read to find a zone \
+             by name",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "zone_id",
+            "ID of the zone that holds the records; found by name when unset",
+        ),
+        FieldSpec::optional(
+            "ttl",
+            "TTL of the TXT records, in seconds; 1 lets Cloudflare choose",
+        )
+        .with_default("120"),
+        FieldSpec::optional(
+            "timeout_secs",
+            "Timeout for a single API request, in seconds",
+        )
+        .with_default("30"),
+        FieldSpec::optional(
+            "propagation_timeout_secs",
+            "Maximum time, in seconds, to wait until every authoritative name server of the \
+             zone serves the record",
+        )
+        .with_default("120"),
+    ];
     type Config = CloudflareDnsConfig;
 
     fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {

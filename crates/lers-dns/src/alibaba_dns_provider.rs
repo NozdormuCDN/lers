@@ -21,6 +21,7 @@ use crate::config_error::ConfigError;
 use crate::created_records::CreatedRecords;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
@@ -340,6 +341,37 @@ impl ConfigurableProvider for AlibabaDnsProvider {
     const KIND: &'static str = KIND;
     const DESCRIPTION: &'static str =
         "Alibaba Cloud DNS (Alidns): manages TXT records through the API with an AccessKey";
+    const ALIASES: &'static [&'static str] = &["aliyun"];
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required(
+            "access_key_id",
+            "AccessKey ID of a RAM user or role with the AliyunDNSFullAccess policy",
+        )
+        .secret(),
+        FieldSpec::required(
+            "access_key_secret",
+            "AccessKey secret that belongs to access_key_id",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "security_token",
+            "Security token of temporary credentials from Security Token Service (STS)",
+        )
+        .secret(),
+        FieldSpec::optional("endpoint", "Host name of the API").with_default(DEFAULT_ENDPOINT),
+        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("600"),
+        FieldSpec::optional(
+            "timeout_secs",
+            "Timeout for a single API request, in seconds",
+        )
+        .with_default("30"),
+        FieldSpec::optional(
+            "propagation_timeout_secs",
+            "Maximum time, in seconds, to wait until every authoritative name server of the \
+             zone serves the record",
+        )
+        .with_default("120"),
+    ];
     type Config = AlibabaDnsConfig;
 
     fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {

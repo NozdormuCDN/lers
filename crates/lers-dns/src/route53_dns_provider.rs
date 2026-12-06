@@ -20,6 +20,7 @@ use crate::cloud_api::{
 use crate::config_error::ConfigError;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
@@ -521,6 +522,48 @@ impl ConfigurableProvider for Route53DnsProvider {
     const KIND: &'static str = KIND;
     const DESCRIPTION: &'static str =
         "Amazon Route 53: manages TXT records through the Route 53 API with an AWS access key";
+    const ALIASES: &'static [&'static str] = &["aws"];
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required("access_key_id", "Access key ID of an IAM user or role").secret(),
+        FieldSpec::required(
+            "secret_access_key",
+            "Secret access key that belongs to access_key_id",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "session_token",
+            "Session token of temporary credentials, such as those from AWS STS",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "hosted_zone_id",
+            "ID of the hosted zone that holds the records; the public hosted zone is found by \
+             name when unset",
+        ),
+        FieldSpec::optional(
+            "endpoint",
+            "Host name of the API; route53.amazonaws.com.cn in the China Regions",
+        )
+        .with_default(DEFAULT_ENDPOINT),
+        FieldSpec::optional(
+            "region",
+            "Region in the credential scope of the signature; cn-northwest-1 in the China \
+             Regions",
+        )
+        .with_default(DEFAULT_REGION),
+        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("60"),
+        FieldSpec::optional(
+            "timeout_secs",
+            "Timeout for a single API request, in seconds",
+        )
+        .with_default("30"),
+        FieldSpec::optional(
+            "propagation_timeout_secs",
+            "Maximum time, in seconds, to wait until Route 53 has applied a change, and then \
+             until every authoritative name server of the zone serves the record",
+        )
+        .with_default("120"),
+    ];
     type Config = Route53DnsConfig;
 
     fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {

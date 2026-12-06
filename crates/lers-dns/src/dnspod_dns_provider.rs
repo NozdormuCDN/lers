@@ -18,6 +18,7 @@ use crate::config_error::ConfigError;
 use crate::created_records::CreatedRecords;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
@@ -404,6 +405,33 @@ impl ConfigurableProvider for DnspodDnsProvider {
     const KIND: &'static str = KIND;
     const DESCRIPTION: &'static str =
         "DNSPod (Tencent Cloud): manages TXT records through API 3.0 with a SecretId and SecretKey";
+    const ALIASES: &'static [&'static str] = &["tencentcloud"];
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required(
+            "secret_id",
+            "SecretId of a Tencent Cloud API key with the QcloudDNSPodFullAccess policy",
+        )
+        .secret(),
+        FieldSpec::required("secret_key", "SecretKey that belongs to secret_id").secret(),
+        FieldSpec::optional("token", "Token of temporary credentials").secret(),
+        FieldSpec::optional(
+            "endpoint",
+            "Host name of the API; dnspod.intl.tencentcloudapi.com for the international site",
+        )
+        .with_default(DEFAULT_ENDPOINT),
+        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("600"),
+        FieldSpec::optional(
+            "timeout_secs",
+            "Timeout for a single API request, in seconds",
+        )
+        .with_default("30"),
+        FieldSpec::optional(
+            "propagation_timeout_secs",
+            "Maximum time, in seconds, to wait until every authoritative name server of the \
+             zone serves the record",
+        )
+        .with_default("120"),
+    ];
     type Config = DnspodDnsConfig;
 
     fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
