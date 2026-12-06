@@ -10,6 +10,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use lers_crypto::{KeyAlgorithm, PrivateKeyMaterial};
+use lers_dns::ProviderRegistry;
 use lers_proto::RenewalInfo;
 use lers_storage::{
     AccountId, AccountStore, CertName, CertStore, CertificateBundle, FsStore, RenewalFailure,
@@ -174,17 +175,11 @@ fn dns_list_shows_builtin_providers() {
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(
-        kinds,
-        [
-            "alidns",
-            "cloudflare",
-            "dnspod",
-            "exec",
-            "memory",
-            "route53"
-        ]
-    );
+    let builtin: Vec<&str> = ProviderRegistry::with_builtin_providers()
+        .providers()
+        .map(|meta| meta.kind)
+        .collect();
+    assert_eq!(kinds, builtin);
 }
 
 #[test]

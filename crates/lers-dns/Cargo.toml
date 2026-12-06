@@ -8,6 +8,16 @@ publish.workspace = true
 
 [features]
 default = ["provider-memory", "provider-exec"]
+# Every provider below. The `lers` binary turns this on, so a new provider joins the binary by
+# joining this list; `cargo xtask check-features` checks that the list is complete.
+all-providers = [
+  "provider-alidns",
+  "provider-cloudflare",
+  "provider-dnspod",
+  "provider-exec",
+  "provider-memory",
+  "provider-route53",
+]
 # In-memory provider: lets unit and integration tests assert on the currently live TXT records.
 provider-memory = ["tokio/sync"]
 # External script provider: runs an external program with a controlled environment and timeout.

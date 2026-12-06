@@ -45,17 +45,11 @@ mod tests {
             .lines()
             .filter_map(|line| line.split_whitespace().next())
             .collect();
-        assert_eq!(
-            kinds,
-            [
-                "alidns",
-                "cloudflare",
-                "dnspod",
-                "exec",
-                "memory",
-                "route53"
-            ]
-        );
+        let builtin: Vec<&str> = ProviderRegistry::with_builtin_providers()
+            .providers()
+            .map(|meta| meta.kind)
+            .collect();
+        assert_eq!(kinds, builtin);
         Ok(())
     }
 }

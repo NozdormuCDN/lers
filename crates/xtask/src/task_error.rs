@@ -41,6 +41,15 @@ pub(crate) enum TaskError {
     EmptyRoot(PathBuf),
     /// A manifest that should declare `provider-*` features declares none.
     NoProviderFeatures(PathBuf),
+    /// A feature of a manifest that should turn on a list of features misses some of them.
+    IncompleteFeature {
+        /// The manifest.
+        path: PathBuf,
+        /// The feature.
+        feature: &'static str,
+        /// The features that it should turn on but does not.
+        missing: Vec<String>,
+    },
 }
 
 impl fmt::Display for TaskError {
@@ -56,6 +65,16 @@ impl fmt::Display for TaskError {
             Self::NoProviderFeatures(path) => {
                 write!(f, "found no `provider-*` features in {}", path.display())
             }
+            Self::IncompleteFeature {
+                path,
+                feature,
+                missing,
+            } => write!(
+                f,
+                "the `{feature}` feature in {} does not turn on {}",
+                path.display(),
+                missing.join(", ")
+            ),
         }
     }
 }
@@ -67,7 +86,8 @@ impl Error for TaskError {
             Self::Failed { .. }
             | Self::PebbleNotReady { .. }
             | Self::EmptyRoot(_)
-            | Self::NoProviderFeatures(_) => None,
+            | Self::NoProviderFeatures(_)
+            | Self::IncompleteFeature { .. } => None,
         }
     }
 }

@@ -53,8 +53,8 @@ renames and Unix signals.
 
 ## DNS providers
 
-Each DNS provider is a cargo feature of `lers-dns`, and the `lers` binary includes all of them;
-`lers dns list` shows the providers of a build.
+Each DNS provider is a cargo feature of `lers-dns`. Its `all-providers` feature turns on every
+provider, and the `lers` binary is built with it; `lers dns list` shows the providers of a build.
 
 | `kind` | Feature | DNS service | Credentials |
 |---|---|---|---|
@@ -186,7 +186,7 @@ every test and repeats the output of each failure at the end.
 |---|---|
 | `fmt [--check]` | `cargo fmt --all`, with `-- --check` |
 | `lint` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
-| `check-features` | `cargo clippy --all-targets -- -D warnings` and `cargo nextest run` for `lers-dns` with no provider, with each `provider-*` feature of its `Cargo.toml` alone and with all features; `cargo clippy --all-targets -- -D warnings` for every other package with no features and with all features, and for `lers-cli` with each feature alone; `cargo clippy -p lers-solver --lib -- -D warnings`, which builds `lers-dns` with no provider |
+| `check-features` | a check that the `all-providers` feature of `lers-dns` turns on each of its `provider-*` features; `cargo clippy --all-targets -- -D warnings` and `cargo nextest run` for `lers-dns` with no provider, with each `provider-*` feature of its `Cargo.toml` alone and with all features; `cargo clippy --all-targets -- -D warnings` for every other package with no features and with all features, and for `lers-cli` with each feature alone; `cargo clippy -p lers-solver --lib -- -D warnings`, which builds `lers-dns` with no provider |
 | `test [ARGS]` | `cargo nextest run --workspace --all-features [ARGS]`; `cargo test --workspace --doc --all-features`, because cargo-nextest does not run doctests; the smoke tests `cargo run --bin lers -- --help`, `cargo run --bin lers -- daemon --help` and `cargo run --bin lers -- daemon --check -c examples/lers.example.toml` |
 | `doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` |
 | `deny` | `cargo deny check` |
