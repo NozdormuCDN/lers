@@ -166,40 +166,48 @@ CI (`.github/workflows/ci.yml`) runs exactly these commands with toolchain 1.99.
 `rust-toolchain.toml`) and `RUSTFLAGS="-D warnings"`. Each one must pass with zero warnings:
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo clippy -p lers-dns --all-targets --no-default-features -- -D warnings
-cargo clippy -p lers-dns --all-targets --no-default-features --features provider-memory -- -D warnings
-cargo clippy -p lers-dns --all-targets --no-default-features --features provider-exec -- -D warnings
-cargo clippy -p lers-dns --all-targets --no-default-features --features provider-cloudflare -- -D warnings
-cargo clippy -p lers-dns --all-targets --no-default-features --features provider-alidns -- -D warnings
-cargo clippy -p lers-dns --all-targets --no-default-features --features provider-dnspod -- -D warnings
-cargo clippy -p lers-dns --all-targets --no-default-features --features provider-route53 -- -D warnings
-cargo clippy -p lers-crypto --all-targets -- -D warnings
-cargo clippy -p lers-cli --all-targets -- -D warnings
-cargo clippy -p lers-proto --all-targets -- -D warnings
-cargo clippy -p lers-core --all-targets -- -D warnings
-cargo clippy -p lers-storage --all-targets -- -D warnings
-cargo test --workspace --all-features      # on Linux and macOS
-cargo run --bin lers -- --help
-cargo run --bin lers -- daemon --help
-cargo run --bin lers -- daemon --check -c examples/lers.example.toml
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-cargo deny check                           # cargo-deny 0.20.2
+cargo xtask fmt --check
+cargo xtask lint
+cargo xtask check-features
+cargo xtask test --profile ci     # on Linux and macOS
+cargo xtask doc
+cargo xtask deny                  # cargo-deny 0.20.2
+cargo xtask pebble --profile ci   # needs Docker, see below
 ```
+
+`cargo xtask` is a cargo alias (`.cargo/config.toml`) for the `xtask` crate, which runs each task
+from the workspace root and prints every command before it runs it. `cargo xtask ci` runs all of
+these tasks but `pebble`, in this order, and stops at the first failure. The tests run with
+[cargo-nextest](https://nexte.st) 0.9.152 (`cargo install cargo-nextest --locked`), configured in
+`.config/nextest.toml`: its `default` profile stops at the first failure, and its `ci` profile runs
+every test and repeats the output of each failure at the end.
+
+| Task | Runs |
+|---|---|
+| `fmt [--check]` | `cargo fmt --all`, with `-- --check` |
+| `lint` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
+| `check-features` | `cargo clippy --all-targets -- -D warnings` and `cargo nextest run` for `lers-dns` with no provider, with each `provider-*` feature of its `Cargo.toml` alone and with all features; `cargo clippy --all-targets -- -D warnings` for every other package with no features and with all features, and for `lers-cli` with each feature alone; `cargo clippy -p lers-solver --lib -- -D warnings`, which builds `lers-dns` with no provider |
+| `test [ARGS]` | `cargo nextest run --workspace --all-features [ARGS]`; `cargo test --workspace --doc --all-features`, because cargo-nextest does not run doctests; the smoke tests `cargo run --bin lers -- --help`, `cargo run --bin lers -- daemon --help` and `cargo run --bin lers -- daemon --check -c examples/lers.example.toml` |
+| `doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` |
+| `deny` | `cargo deny check` |
+| `pebble [ARGS]` | the end-to-end tests against Pebble, below |
 
 The end-to-end tests of the library and of the `lers` binary run against
 [Pebble](https://github.com/letsencrypt/pebble). Pebble rejects 15% of nonces, so the tests also
-exercise the `badNonce` retry path. The `ml-dsa` feature adds the test with ML-DSA keys:
+exercise the `badNonce` retry path. `cargo xtask pebble` runs them as the CI job does: it starts
+Pebble with `docker compose -f docker-compose.pebble.yml up -d`, waits up to 60 seconds for
+`https://localhost:14000/dir`, copies Pebble's minica root out of the container to
+`crates/lers-core/tests/fixtures/pebble.minica.pem` and runs
 
 ```sh
-docker compose -f docker-compose.pebble.yml up -d
-mkdir -p crates/lers-core/tests/fixtures
-docker compose -f docker-compose.pebble.yml cp \
-    pebble:/test/certs/pebble.minica.pem crates/lers-core/tests/fixtures/pebble.minica.pem
-cargo test -p lers-core -p lers-cli --features lers-cli/ml-dsa --test pebble -- --ignored
-docker compose -f docker-compose.pebble.yml down
+cargo nextest run -p lers-core -p lers-cli --features lers-cli/ml-dsa --test pebble --run-ignored only
 ```
+
+with any extra arguments. If anything fails, it prints Pebble's logs. Either way, it then stops
+Pebble and removes the copied root; after an interrupted run, such as one stopped with Ctrl-C,
+`docker compose -f docker-compose.pebble.yml down` stops Pebble. The tests run one at a time, as
+the `pebble` test group of `.config/nextest.toml` requires, and the `ml-dsa` feature adds the test
+with ML-DSA keys.
 
 The HTTP-01 and TLS-ALPN-01 tests answer Pebble's validation requests from this machine, on
 ports 5002 and 5001. Pebble reaches the machine at the compose network's gateway, 10.30.50.1,
