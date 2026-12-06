@@ -11,9 +11,11 @@ use lers_dns::{
     DnsError, DnsProvider, ProviderConfig, ProviderOptions, ProviderRegistry, Route53DnsConfig,
     Route53DnsProvider,
 };
+use lers_proto::Dns01TxtValue;
 use roxmltree::{Document, Node};
 use tokio::time::Instant;
 
+use crate::support::contract::{CloudApi, ErrorReply, contract_tests};
 use crate::support::{
     Recorded, ScriptedTransport, TestResult, challenge_name, error_chain, values,
 };
@@ -208,6 +210,148 @@ fn changes(request: &Recorded) -> Result<Vec<Change>, Box<dyn Error>> {
         })
         .collect()
 }
+
+/// The listing of the record sets that starts at the challenge name, whose TXT record set holds
+/// `values`.
+fn listing(values: &[&Dns01TxtValue]) -> String {
+    if values.is_empty() {
+        return no_txt_record_set();
+    }
+    let values: Vec<&str> = values.iter().map(|value| value.as_str()).collect();
+    txt_record_set(60, &values)
+}
+
+/// The Route 53 API, as the contract tests script it.
+struct Route53Api;
+
+impl CloudApi for Route53Api {
+    const KIND: &'static str = "route53";
+    const HOST: &'static str = "route53.amazonaws.com";
+    const SETTINGS: &'static [(&'static str, &'static str)] = &[
+        ("access_key_id", ACCESS_KEY_ID),
+        ("secret_access_key", SECRET_ACCESS_KEY),
+    ];
+    type Provider = Route53DnsProvider<ScriptedTransport>;
+
+    fn provider(
+        settings: &str,
+        transport: &ScriptedTransport,
+    ) -> Result<Self::Provider, Box<dyn Error>> {
+        Ok(Route53DnsProvider::with_transport(
+            toml::from_str(settings)?,
+            transport.clone(),
+        )?)
+    }
+
+    fn first_request() -> (Method, String) {
+        (Method::GET, zones_uri("_acme-challenge.example.com"))
+    }
+
+    fn expect_zone(transport: &ScriptedTransport) {
+        transport
+            .expect(
+                Method::GET,
+                &zones_uri("_acme-challenge.example.com"),
+                StatusCode::OK,
+                hosted_zones(&[]),
+            )
+            .expect(
+                Method::GET,
+                &zones_uri("example.com"),
+                StatusCode::OK,
+                hosted_zones(&[(ZONE_ID, "example.com.", false)]),
+            );
+    }
+
+    fn expect_present(
+        transport: &ScriptedTransport,
+        published: &[&Dns01TxtValue],
+        _: &Dns01TxtValue,
+    ) {
+        transport
+            .expect(
+                Method::GET,
+                &record_sets_uri(),
+                StatusCode::OK,
+                listing(published),
+            )
+            .expect(
+                Method::POST,
+                &change_uri(),
+                StatusCode::OK,
+                change_info("INSYNC"),
+            );
+    }
+
+    fn expect_cleanup(
+        transport: &ScriptedTransport,
+        published: &[&Dns01TxtValue],
+        _: &Dns01TxtValue,
+    ) {
+        transport
+            .expect(
+                Method::GET,
+                &record_sets_uri(),
+                StatusCode::OK,
+                listing(published),
+            )
+            // Cleanup does not wait until the change is in sync.
+            .expect(
+                Method::POST,
+                &change_uri(),
+                StatusCode::OK,
+                change_info("PENDING"),
+            );
+    }
+
+    fn expect_cleanup_of_deleted(transport: &ScriptedTransport, _: &Dns01TxtValue) {
+        transport.expect(
+            Method::GET,
+            &record_sets_uri(),
+            StatusCode::OK,
+            no_txt_record_set(),
+        );
+    }
+
+    fn expect_cleanup_of_unknown(transport: &ScriptedTransport, _: &Dns01TxtValue) {
+        transport.expect(
+            Method::GET,
+            &record_sets_uri(),
+            StatusCode::OK,
+            no_txt_record_set(),
+        );
+    }
+
+    fn unauthorized() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::FORBIDDEN,
+            body: error_response(
+                "InvalidClientTokenId",
+                "The security token included in the request is invalid.",
+            ),
+            message: "InvalidClientTokenId: \
+                      The security token included in the request is invalid.",
+        }
+    }
+
+    fn rate_limited() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::BAD_REQUEST,
+            body: error_response("Throttling", "Rate exceeded"),
+            message: "Throttling: Rate exceeded",
+        }
+    }
+
+    fn unavailable() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: error_response("ServiceUnavailable", "Service is unavailable."),
+            message: "ServiceUnavailable: Service is unavailable.",
+        }
+    }
+}
+
+contract_tests!(Route53Api);
 
 #[tokio::test(start_paused = true)]
 async fn present_finds_the_zone_creates_the_set_and_waits_until_it_is_in_sync() -> TestResult {
@@ -562,47 +706,6 @@ async fn present_fails_when_the_change_is_not_in_sync_in_time() -> TestResult {
         "{error:?}"
     );
     assert_eq!(transport.remaining(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn api_errors_report_the_code_and_message_but_not_the_secret() -> TestResult {
-    let (value, _) = values();
-    let transport = ScriptedTransport::default();
-    transport.expect(
-        Method::GET,
-        &record_sets_uri(),
-        StatusCode::FORBIDDEN,
-        error_response(
-            "InvalidClientTokenId",
-            "The security token included in the request is invalid.",
-        ),
-    );
-    let provider = provider_in_zone(&transport)?;
-
-    let error = provider
-        .present(&challenge_name()?, &value)
-        .await
-        .expect_err("a rejected request must fail");
-
-    assert!(
-        matches!(
-            &error,
-            DnsError::Api { provider, status: 403, message }
-                if provider == "route53"
-                    && message
-                        == "InvalidClientTokenId: \
-                            The security token included in the request is invalid."
-        ),
-        "{error:?}"
-    );
-    let text = error_chain(&error);
-    assert!(!text.contains(SECRET_ACCESS_KEY), "{text}");
-    assert_eq!(
-        transport.remaining(),
-        0,
-        "an authentication error is not retried"
-    );
     Ok(())
 }
 

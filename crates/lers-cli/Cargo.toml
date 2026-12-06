@@ -24,13 +24,7 @@ mtc = ["dep:x509-parser", "lers-core/mtc", "lers-proto/mtc", "lers-storage/mtc"]
 clap.workspace = true
 lers-core.workspace = true
 lers-crypto.workspace = true
-lers-dns = { workspace = true, features = [
-  "default",
-  "provider-alidns",
-  "provider-cloudflare",
-  "provider-dnspod",
-  "provider-route53",
-] }
+lers-dns = { workspace = true, features = ["all-providers"] }
 lers-proto.workspace = true
 lers-solver.workspace = true
 lers-storage.workspace = true

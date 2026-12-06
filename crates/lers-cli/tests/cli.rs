@@ -10,6 +10,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use lers_crypto::{KeyAlgorithm, PrivateKeyMaterial};
+use lers_dns::ProviderRegistry;
 use lers_proto::RenewalInfo;
 use lers_storage::{
     AccountId, AccountStore, CertName, CertStore, CertificateBundle, FsStore, RenewalFailure,
@@ -174,17 +175,36 @@ fn dns_list_shows_builtin_providers() {
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(
-        kinds,
-        [
-            "alidns",
-            "cloudflare",
-            "dnspod",
-            "exec",
-            "memory",
-            "route53"
-        ]
-    );
+    let builtin: Vec<&str> = ProviderRegistry::with_builtin_providers()
+        .providers()
+        .map(|meta| meta.kind)
+        .collect();
+    assert_eq!(kinds, builtin);
+}
+
+#[test]
+fn dns_info_shows_the_settings_of_a_kind_or_an_alias() {
+    for meta in ProviderRegistry::with_builtin_providers().providers() {
+        for name in std::iter::once(meta.kind).chain(meta.aliases.iter().copied()) {
+            let run = lers(&["dns", "info", name]);
+            assert!(run.success, "{}", run.stderr);
+            assert!(
+                run.stdout.starts_with(&format!("Kind: {}\n", meta.kind)),
+                "{}",
+                run.stdout
+            );
+            for field in meta.fields {
+                let line = format!("\n  {} (", field.name());
+                assert!(run.stdout.contains(&line), "{}", run.stdout);
+            }
+        }
+    }
+
+    let run = lers(&["dns", "info", "nope"]);
+    assert!(!run.success);
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+    assert!(run.stderr.contains("lers::dns::unknown"), "{}", run.stderr);
+    assert!(run.stderr.contains("lers dns list"), "{}", run.stderr);
 }
 
 #[test]

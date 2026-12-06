@@ -15,28 +15,25 @@
 //! This crate never reads process environment variables: every instance receives its credentials
 //! through an explicit `Config` struct.
 
-#[cfg(feature = "provider-alidns")]
+#[cfg(feature = "_signer-acs3")]
 mod acs3_signer;
 #[cfg(feature = "provider-alidns")]
 mod alibaba_dns_provider;
-#[cfg(any(
-    feature = "provider-cloudflare",
-    feature = "provider-alidns",
-    feature = "provider-dnspod",
-    feature = "provider-route53"
-))]
+#[cfg(feature = "_signer-bearer")]
+mod bearer_signer;
+#[cfg(feature = "_cloud-api")]
 mod cloud_api;
+#[cfg(feature = "_engine")]
+mod cloud_vendor;
 #[cfg(feature = "provider-cloudflare")]
 mod cloudflare_dns_provider;
 mod concurrency_policy;
 mod config_deserializer;
 mod config_error;
-#[cfg(any(
-    feature = "provider-cloudflare",
-    feature = "provider-alidns",
-    feature = "provider-dnspod"
-))]
+#[cfg(feature = "_engine-crud")]
 mod created_records;
+#[cfg(feature = "_engine-crud")]
+mod crud_provider;
 mod dns_error;
 mod dns_provider;
 #[cfg(feature = "provider-dnspod")]
@@ -44,47 +41,60 @@ mod dnspod_dns_provider;
 mod dyn_dns_provider;
 #[cfg(feature = "provider-exec")]
 mod exec_dns_provider;
+mod field_spec;
+#[cfg(feature = "_engine-rrset")]
+mod keyed_mutex;
 #[cfg(feature = "provider-memory")]
 mod memory_dns_provider;
+mod plugin_registration;
 mod propagation;
 mod provider_config;
+#[cfg(feature = "_engine")]
+mod provider_delegation;
+mod provider_meta;
 mod provider_options;
 mod provider_registry;
-#[cfg(any(
-    feature = "provider-alidns",
-    feature = "provider-dnspod",
-    feature = "provider-route53"
-))]
+mod record_name_style;
+#[cfg(feature = "_signing")]
 mod request_signing;
 #[cfg(feature = "provider-route53")]
 mod route53_dns_provider;
-#[cfg(feature = "provider-route53")]
+#[cfg(feature = "_engine-rrset")]
+mod rrset_provider;
+#[cfg(feature = "_signer-sigv4")]
 mod sigv4_signer;
-#[cfg(feature = "provider-dnspod")]
+#[cfg(feature = "_signer-tc3")]
 mod tc3_signer;
 mod txt_record_status;
+#[cfg(feature = "_cloud-api")]
+mod vendor_error;
+#[cfg(feature = "_engine")]
+mod zone_cache;
 mod zone_locator;
 
-#[cfg(feature = "provider-alidns")]
-pub use alibaba_dns_provider::{AlibabaDnsConfig, AlibabaDnsProvider};
-#[cfg(feature = "provider-cloudflare")]
-pub use cloudflare_dns_provider::{CloudflareDnsConfig, CloudflareDnsProvider};
 pub use concurrency_policy::ConcurrencyPolicy;
 pub use config_error::ConfigError;
 pub use dns_error::DnsError;
 pub use dns_provider::DnsProvider;
-#[cfg(feature = "provider-dnspod")]
-pub use dnspod_dns_provider::{DnspodDnsConfig, DnspodDnsProvider};
 pub use dyn_dns_provider::DynDnsProvider;
-#[cfg(feature = "provider-exec")]
-pub use exec_dns_provider::{ExecDnsConfig, ExecDnsProvider};
-#[cfg(feature = "provider-memory")]
-pub use memory_dns_provider::{MemoryDnsConfig, MemoryDnsProvider};
+pub use field_spec::FieldSpec;
 pub use propagation::Propagation;
 pub use provider_config::ProviderConfig;
+pub use provider_meta::ProviderMeta;
 pub use provider_options::ProviderOptions;
-pub use provider_registry::{ConfigurableProvider, ProviderInfo, ProviderRegistry};
-#[cfg(feature = "provider-route53")]
-pub use route53_dns_provider::{Route53DnsConfig, Route53DnsProvider};
+pub use provider_registry::{ConfigurableProvider, ProviderRegistry};
+pub use record_name_style::RecordNameStyle;
 pub use txt_record_status::TxtRecordStatus;
 pub use zone_locator::ZoneLocator;
+
+// The built-in providers: the feature that compiles each one, its module, its provider type and
+// its `Config` type. Each line re-exports both types and registers the provider in
+// `ProviderRegistry::with_builtin_providers`; see `plugin_registration`.
+plugin_registration::register_plugins! {
+    "provider-alidns" => alibaba_dns_provider::{AlibabaDnsProvider, AlibabaDnsConfig},
+    "provider-cloudflare" => cloudflare_dns_provider::{CloudflareDnsProvider, CloudflareDnsConfig},
+    "provider-dnspod" => dnspod_dns_provider::{DnspodDnsProvider, DnspodDnsConfig},
+    "provider-exec" => exec_dns_provider::{ExecDnsProvider, ExecDnsConfig},
+    "provider-memory" => memory_dns_provider::{MemoryDnsProvider, MemoryDnsConfig},
+    "provider-route53" => route53_dns_provider::{Route53DnsProvider, Route53DnsConfig},
+}

@@ -79,23 +79,16 @@ fn sh_config(script: &str, timeout_secs: NonZeroU64) -> ExecDnsConfig {
 #[tokio::test]
 async fn registry_builds_builtin_providers_from_toml() {
     let registry = ProviderRegistry::with_builtin_providers();
+    // Each cloud provider's contract tests build it from the registry; these tests need the
+    // providers below.
     let kinds: Vec<&str> = registry.providers().map(|info| info.kind).collect();
-    let expected = [
-        #[cfg(feature = "provider-alidns")]
-        "alidns",
-        #[cfg(feature = "provider-cloudflare")]
-        "cloudflare",
-        #[cfg(feature = "provider-dnspod")]
-        "dnspod",
-        "exec",
-        "memory",
-        #[cfg(feature = "provider-route53")]
-        "route53",
-    ];
-    assert_eq!(
-        kinds, expected,
-        "built-in providers are listed in name order"
+    assert!(
+        kinds.is_sorted_by(|kind, next| kind < next),
+        "built-in providers are listed in name order: {kinds:?}"
     );
+    for kind in ["exec", "memory"] {
+        assert!(kinds.contains(&kind), "`{kind}` is missing: {kinds:?}");
+    }
 
     let config: ProviderConfig =
         toml::from_str(r#"concurrency = "keyed-by-zone""#).expect("TOML must be valid");

@@ -13,6 +13,7 @@ use tokio::time;
 use crate::concurrency_policy::ConcurrencyPolicy;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
@@ -192,6 +193,30 @@ impl ConfigurableProvider for ExecDnsProvider {
     const KIND: &'static str = "exec";
     const DESCRIPTION: &'static str =
         "Runs an external script (controlled env + timeout) to publish and clean up TXT records";
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required("command", "Program to run; an absolute path is recommended"),
+        FieldSpec::optional("args", "Fixed arguments placed before the action arguments"),
+        FieldSpec::optional("timeout_secs", "Timeout for a single run, in seconds")
+            .with_default("60"),
+        FieldSpec::optional(
+            "env",
+            "Table of extra environment variables for the program, usually API credentials",
+        )
+        .secret(),
+        FieldSpec::optional("path", "PATH of the program").with_default(DEFAULT_CHILD_PATH),
+        FieldSpec::optional(
+            "concurrency",
+            "Concurrency policy that the program requires: parallel, keyed-by-zone or \
+             global-serial",
+        )
+        .with_default("parallel"),
+        FieldSpec::optional(
+            "propagation_timeout_secs",
+            "Maximum time, in seconds, to wait until every authoritative name server of the \
+             zone serves the record",
+        )
+        .with_default("120"),
+    ];
     type Config = ExecDnsConfig;
 
     fn from_config(config: Self::Config, _: &ProviderOptions) -> Result<Self, DnsError> {

@@ -1,16 +1,10 @@
 //! The checks that CI runs, one function per task.
 
 use std::ffi::OsStr;
-use std::fs;
 
-use crate::step::{Step, workspace_root};
+use crate::dns_manifest::{self, ALL_PROVIDERS_FEATURE};
+use crate::step::Step;
 use crate::task_error::TaskError;
-
-/// The manifest whose `provider-*` features `check-features` tries one at a time.
-const DNS_MANIFEST: &str = "crates/lers-dns/Cargo.toml";
-
-/// The prefix of the lers-dns features that each turn on one DNS provider.
-const PROVIDER_FEATURE_PREFIX: &str = "provider-";
 
 /// The packages and feature selections besides lers-dns that `check-features` lints: each package
 /// with no features and with all of them, and lers-cli with each feature alone. A package built on
@@ -60,7 +54,8 @@ pub(crate) fn lint() -> Result<(), TaskError> {
     clippy(["--workspace", "--all-targets", "--all-features"])
 }
 
-/// Runs clippy and the tests of lers-dns with no provider, with each provider alone and with all
+/// Checks that the `all-providers` feature of lers-dns turns on each of its providers. Then runs
+/// clippy and the tests of lers-dns with no provider, with each provider alone and with all
 /// features; then clippy on each selection of [`PACKAGE_FEATURE_SETS`], and on lers-solver without
 /// its tests, which builds lers-dns with no provider at all.
 pub(crate) fn check_features() -> Result<(), TaskError> {
@@ -133,84 +128,21 @@ where
 }
 
 /// Returns the `provider-*` features of lers-dns, read from its manifest so that a new provider
-/// joins the feature matrix without a change here.
+/// joins the feature matrix without a change here, after checking that its `all-providers`
+/// feature turns on each of them.
 fn dns_provider_features() -> Result<Vec<String>, TaskError> {
-    let path = workspace_root().join(DNS_MANIFEST);
-    let manifest = fs::read_to_string(&path).map_err(|source| TaskError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    let providers = provider_features(&manifest);
+    let (path, manifest) = dns_manifest::read()?;
+    let providers = dns_manifest::provider_features(&manifest);
     if providers.is_empty() {
         return Err(TaskError::NoProviderFeatures(path));
     }
+    let missing = dns_manifest::missing_from_all_providers(&manifest, &providers);
+    if !missing.is_empty() {
+        return Err(TaskError::IncompleteFeature {
+            path,
+            feature: ALL_PROVIDERS_FEATURE,
+            missing,
+        });
+    }
     Ok(providers)
-}
-
-/// Returns the keys of the `[features]` table of a manifest that start with
-/// [`PROVIDER_FEATURE_PREFIX`], in the order they appear. Only keys at the start of a line count,
-/// which is how the workspace's manifests are formatted.
-fn provider_features(manifest: &str) -> Vec<String> {
-    let mut in_features = false;
-    let mut providers = Vec::new();
-    for line in manifest.lines() {
-        let line = line.trim_end();
-        if line.starts_with('[') {
-            in_features = line == "[features]";
-            continue;
-        }
-        if !in_features || !line.starts_with(PROVIDER_FEATURE_PREFIX) {
-            continue;
-        }
-        if let Some((key, _)) = line.split_once('=') {
-            providers.push(key.trim().to_owned());
-        }
-    }
-    providers
-}
-
-#[cfg(test)]
-mod tests {
-    use super::provider_features;
-
-    #[test]
-    fn provider_features_are_read_from_the_features_table_only() {
-        let manifest = "\
-[package]
-name = \"lers-dns\"
-
-[features]
-default = [\"provider-memory\"]
-# A provider.
-provider-memory = [\"tokio/sync\"]
-provider-route53 = [
-  \"dep:aws-lc-rs\",
-]
-_engine-crud = []
-
-[dependencies]
-provider-lookalike = \"1\"
-";
-        assert_eq!(
-            provider_features(manifest),
-            ["provider-memory", "provider-route53"]
-        );
-    }
-
-    #[test]
-    fn the_lers_dns_manifest_has_provider_features() {
-        let manifest = include_str!("../../lers-dns/Cargo.toml");
-        let providers = provider_features(manifest);
-        assert!(
-            providers
-                .iter()
-                .any(|provider| provider == "provider-memory"),
-            "{providers:?}"
-        );
-        assert!(
-            providers
-                .iter()
-                .all(|provider| provider.starts_with("provider-"))
-        );
-    }
 }

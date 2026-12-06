@@ -8,7 +8,7 @@ use http::Method;
 use zeroize::Zeroizing;
 
 /// SHA-256 of an empty body, in hex.
-#[cfg(feature = "provider-alidns")]
+#[cfg(feature = "_signer-acs3")]
 pub(crate) const EMPTY_BODY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 

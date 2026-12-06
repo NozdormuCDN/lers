@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 use crate::concurrency_policy::ConcurrencyPolicy;
 use crate::dns_error::DnsError;
 use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
 
@@ -103,6 +104,11 @@ impl DnsProvider for MemoryDnsProvider {
 impl ConfigurableProvider for MemoryDnsProvider {
     const KIND: &'static str = "memory";
     const DESCRIPTION: &'static str = "Keeps TXT records in process memory for tests and dry runs";
+    const FIELDS: &'static [FieldSpec] = &[FieldSpec::optional(
+        "concurrency",
+        "Concurrency policy to simulate: parallel, keyed-by-zone or global-serial",
+    )
+    .with_default("parallel")];
     type Config = MemoryDnsConfig;
 
     fn from_config(config: Self::Config, _: &ProviderOptions) -> Result<Self, DnsError> {

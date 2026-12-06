@@ -1,0 +1,395 @@
+// Started with `cargo xtask new-provider __kind__ --archetype crud`. The requests below are those
+// of a made-up JSON API, which tests/__kind__.rs scripts. Replace them with the requests of the
+// real API where the TODO comments point, change the tests to match, and delete this comment.
+
+use std::fmt::{self, Debug, Formatter};
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use http::{Method, Request, Response};
+use lers_http::{HttpTransport, ReqwestTransport};
+use lers_proto::{Dns01TxtValue, Fqdn};
+use secrecy::SecretString;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::bearer_signer;
+use crate::cloud_api::{self, Backoff, path_segment, query_string, send};
+use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
+use crate::config_error::ConfigError;
+use crate::crud_provider::{CrudProvider, CrudVendor, TxtRecord};
+use crate::dns_error::DnsError;
+use crate::field_spec::FieldSpec;
+use crate::propagation::Propagation;
+use crate::provider_delegation::delegate_dns_provider;
+use crate::provider_options::ProviderOptions;
+use crate::provider_registry::ConfigurableProvider;
+use crate::record_name_style::RecordNameStyle;
+use crate::vendor_error::{VendorError, VendorErrorKind};
+
+/// Provider kind name.
+const KIND: &str = "__kind__";
+/// Base URL of the API. TODO: the real one.
+const API_BASE: &str = "https://api.__kind__.example/v1";
+/// Default TTL of the TXT records, in seconds.
+const DEFAULT_TTL: u32 = 120;
+/// Default timeout for a single API request, in seconds.
+const DEFAULT_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(30).unwrap();
+
+/// Configuration for the `__kind__` provider.
+///
+/// TODO: the settings of the real API. Keep each credential in a [`SecretString`], and describe
+/// every setting in [`FIELDS`](ConfigurableProvider::FIELDS), in the order of the fields.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct __Name__DnsConfig {
+    /// API token that can edit the DNS records of the zones. In a
+    /// [`ProviderConfig`](crate::ProviderConfig), `api_token_file` can name a file that holds it.
+    pub api_token: SecretString,
+    /// TTL of the TXT records, in seconds.
+    #[serde(default = "default_ttl")]
+    pub ttl: u32,
+    /// Timeout for a single API request, in seconds.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: NonZeroU64,
+    /// Maximum time, in seconds, to wait until every authoritative name server of the zone serves
+    /// the record: the provider's [`Propagation::timeout`](crate::Propagation::timeout); 120 if
+    /// unset.
+    #[serde(default)]
+    pub propagation_timeout_secs: Option<u64>,
+}
+
+fn default_ttl() -> u32 {
+    DEFAULT_TTL
+}
+
+fn default_timeout_secs() -> NonZeroU64 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+/// Provider that publishes TXT records through the API of `__kind__`.
+///
+/// Each value is a TXT record of its own, so a name can hold several values at once. Cleanup
+/// deletes the record that holds the value and leaves other values in place.
+pub struct __Name__DnsProvider<T: HttpTransport = ReqwestTransport> {
+    engine: CrudProvider<__Name__<T>>,
+}
+
+/// The requests of the API.
+struct __Name__<T> {
+    config: __Name__DnsConfig,
+    transport: T,
+}
+
+impl __Name__DnsProvider {
+    /// Creates a provider that connects with a [`ReqwestTransport`], through the proxy of
+    /// `options` if it names one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request, and
+    /// [`DnsError::Transport`] if the transport cannot be set up.
+    pub fn new(config: __Name__DnsConfig, options: &ProviderOptions) -> Result<Self, DnsError> {
+        let timeout = Duration::from_secs(config.timeout_secs.get());
+        let transport = cloud_api::default_transport(KIND, timeout, options)?;
+        Self::with_transport(config, transport)
+    }
+}
+
+impl<T: HttpTransport> __Name__DnsProvider<T> {
+    /// Creates a provider that sends its requests through `transport`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::InvalidConfig`] if a setting cannot be used in a request.
+    pub fn with_transport(config: __Name__DnsConfig, transport: T) -> Result<Self, DnsError> {
+        // TODO: check every setting that goes into a request, so that a bad one fails here and
+        // not in the first request.
+        if !bearer_signer::is_valid_token(&config.api_token) {
+            return Err(invalid_config(
+                "api_token",
+                "must be visible ASCII characters without spaces",
+            ));
+        }
+        Ok(Self {
+            engine: CrudProvider::new(__Name__ { config, transport }),
+        })
+    }
+}
+
+impl<T: HttpTransport> CloudVendor for __Name__<T> {
+    const KIND: &'static str = KIND;
+    // TODO: how the real API writes the name of a record.
+    const RECORD_NAME_STYLE: RecordNameStyle = RecordNameStyle::RelativeToZone { apex_marker: "@" };
+    /// The zone ID.
+    type Zone = String;
+
+    fn propagation(&self) -> Propagation {
+        cloud_vendor::propagation(self.config.ttl, self.config.propagation_timeout_secs)
+    }
+
+    async fn find_zone(
+        &self,
+        _: &Fqdn,
+        candidates: &[Fqdn],
+    ) -> Result<Option<ZoneMatch<String>>, VendorError> {
+        // TODO: the zone lookup of the real API. This one asks for the zone of each candidate
+        // name until the account has one.
+        for candidate in candidates {
+            let query = query_string(&[("name", candidate.without_trailing_dot())]);
+            let zones: Vec<Zone> = self
+                .call(&Method::GET, &format!("/zones?{query}"), None)
+                .await?;
+            let found = zones
+                .iter()
+                .find(|zone| Fqdn::try_new(&zone.name).is_ok_and(|name| name == *candidate));
+            if let Some(zone) = found {
+                return Ok(Some(ZoneMatch {
+                    apex: Some(candidate.clone()),
+                    zone: path_segment(&zone.id, "zone ID")?.to_owned(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<T: HttpTransport> CrudVendor for __Name__<T> {
+    /// The record ID.
+    type Record = String;
+
+    async fn create_txt(
+        &self,
+        zone: &String,
+        _: &Fqdn,
+        name: &str,
+        value: &Dns01TxtValue,
+    ) -> Result<String, VendorError> {
+        // TODO: the request of the real API. Its answer that the record exists already must be an
+        // error of kind Conflict; see `error_kind`.
+        let body = encode(&NewRecord {
+            kind: "TXT",
+            name,
+            content: value.as_str(),
+            ttl: self.config.ttl,
+        })?;
+        let created: Created = self
+            .call(&Method::POST, &format!("/zones/{zone}/records"), Some(&body))
+            .await?;
+        Ok(path_segment(&created.id, "record ID")?.to_owned())
+    }
+
+    async fn list_txt(
+        &self,
+        zone: &String,
+        _: &Fqdn,
+        name: &str,
+    ) -> Result<Vec<TxtRecord<String>>, VendorError> {
+        // TODO: the request of the real API, which may take one request for each page.
+        let query = query_string(&[("name", name), ("type", "TXT")]);
+        let records: Vec<Record> = self
+            .call(&Method::GET, &format!("/zones/{zone}/records?{query}"), None)
+            .await?;
+        Ok(records
+            .into_iter()
+            .map(|record| TxtRecord {
+                record: record.id,
+                content: record.content,
+            })
+            .collect())
+    }
+
+    async fn delete_txt(&self, zone: &String, record: &String) -> Result<(), VendorError> {
+        // TODO: the request of the real API. Its answer that the record does not exist must be an
+        // error of kind NotFound; see `error_kind`.
+        let path = format!(
+            "/zones/{zone}/records/{}",
+            path_segment(record, "record ID")?
+        );
+        self.call(&Method::DELETE, &path, None).await
+    }
+}
+
+impl<T: HttpTransport> __Name__<T> {
+    /// Sends a request, retrying transient failures, and returns the body of the response.
+    async fn call<R: DeserializeOwned>(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+    ) -> Result<R, VendorError> {
+        let mut backoff = Backoff::default();
+        loop {
+            let request = self.request(method, path_and_query, body)?;
+            match send(&self.transport, request)
+                .await
+                .and_then(|response| parse_response(&response))
+            {
+                Err(error) => {
+                    backoff
+                        .retry_after(error, VendorError::is_retryable)
+                        .await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Builds a request. TODO: the authentication of the real API, such as the signature of
+    /// `acs3_signer`, `tc3_signer` or `sigv4_signer`.
+    fn request(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Request<Vec<u8>>, VendorError> {
+        let authorization = bearer_signer::authorization(&self.config.api_token)?;
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(format!("{API_BASE}{path_and_query}"))
+            .header(ACCEPT, "application/json")
+            .header(AUTHORIZATION, authorization);
+        if body.is_some() {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+        Ok(builder.body(body.map(<[u8]>::to_vec).unwrap_or_default())?)
+    }
+}
+
+impl<T: HttpTransport> Debug for __Name__DnsProvider<T> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("__Name__DnsProvider")
+            .field("config", &self.engine.vendor().config)
+            .finish_non_exhaustive()
+    }
+}
+
+delegate_dns_provider!(__Name__DnsProvider);
+
+impl ConfigurableProvider for __Name__DnsProvider {
+    const KIND: &'static str = KIND;
+    // TODO: the DNS service, its API and the credentials that it takes.
+    const DESCRIPTION: &'static str =
+        "__Name__: manages TXT records through its API with an API token";
+    // TODO: other names of the kind, such as those that other ACME clients use, if any.
+    const ALIASES: &'static [&'static str] = &[];
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required(
+            "api_token",
+            "API token that can edit the DNS records of the zones",
+        )
+        .secret(),
+        FieldSpec::optional("ttl", "TTL of the TXT records, in seconds").with_default("120"),
+        FieldSpec::optional(
+            "timeout_secs",
+            "Timeout for a single API request, in seconds",
+        )
+        .with_default("30"),
+        FieldSpec::optional(
+            "propagation_timeout_secs",
+            "Maximum time, in seconds, to wait until every authoritative name server of the \
+             zone serves the record",
+        )
+        .with_default("120"),
+    ];
+    type Config = __Name__DnsConfig;
+
+    fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
+        Self::new(config, options)
+    }
+}
+
+/// Body of a request that creates a record.
+#[derive(Serialize)]
+struct NewRecord<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    name: &'a str,
+    content: &'a str,
+    ttl: u32,
+}
+
+#[derive(Deserialize)]
+struct Zone {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    id: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct Created {
+    id: String,
+}
+
+/// Body of an error response.
+#[derive(Deserialize)]
+struct ApiError {
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// Returns the body of a successful response, or the error that the response reports.
+///
+/// TODO: the responses of the real API.
+fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R, VendorError> {
+    let status = response.status().as_u16();
+    if !response.status().is_success() {
+        let error: ApiError = serde_json::from_slice(response.body()).map_err(|error| {
+            VendorError::unexpected(status, &format!("the body is not an API error: {error}"))
+        })?;
+        return Err(VendorError::api(
+            error_kind(status),
+            status,
+            error.code,
+            &error.message,
+        ));
+    }
+    // A response without a body, such as the answer to a deletion, is read as `null`.
+    let body: &[u8] = if response.body().is_empty() {
+        b"null"
+    } else {
+        response.body()
+    };
+    serde_json::from_slice(body)
+        .map_err(|error| VendorError::unexpected(status, &format!("unexpected body: {error}")))
+}
+
+/// Returns what an error response means.
+///
+/// TODO: the error codes of the real API, where they say more than the status does, as in
+/// `cloudflare_dns_provider.rs`.
+fn error_kind(status: u16) -> VendorErrorKind {
+    match status {
+        404 => VendorErrorKind::NotFound,
+        409 => VendorErrorKind::Conflict,
+        _ => VendorErrorKind::from_status(status),
+    }
+}
+
+fn encode(body: &impl Serialize) -> Result<Vec<u8>, VendorError> {
+    serde_json::to_vec(body).map_err(|error| {
+        VendorError::Dns(DnsError::Provider {
+            provider: KIND.to_owned(),
+            message: format!("cannot encode the request body: {error}"),
+        })
+    })
+}
+
+fn invalid_config(key: &str, message: &str) -> DnsError {
+    DnsError::InvalidConfig {
+        kind: KIND.to_owned(),
+        source: Box::new(ConfigError::Invalid {
+            key: key.to_owned(),
+            message: message.to_owned(),
+        }),
+    }
+}

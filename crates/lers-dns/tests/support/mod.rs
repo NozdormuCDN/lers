@@ -10,6 +10,8 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use lers_http::{HttpError, HttpTransport};
 use lers_proto::{Dns01TxtValue, Fqdn};
 
+pub(crate) mod contract;
+
 /// Result of a test function.
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 

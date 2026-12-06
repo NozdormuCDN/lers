@@ -9,8 +9,10 @@ use lers_dns::{
     CloudflareDnsConfig, CloudflareDnsProvider, DnsError, DnsProvider, ProviderConfig,
     ProviderOptions, ProviderRegistry,
 };
+use lers_proto::Dns01TxtValue;
 use serde_json::{Value, json};
 
+use crate::support::contract::{CloudApi, ErrorReply, contract_tests};
 use crate::support::{ScriptedTransport, TestResult, challenge_name, error_chain, values};
 
 const API: &str = "https://api.cloudflare.com/client/v4";
@@ -83,6 +85,112 @@ fn failure(code: u32, message: &str) -> String {
 fn txt_record(id: &str, content: &str) -> Value {
     json!({ "id": id, "type": "TXT", "name": NAME, "content": content, "ttl": 120 })
 }
+
+/// Cloudflare API v4, as the contract tests script it. The ID of the record that holds a value
+/// is the value itself.
+struct CloudflareApi;
+
+impl CloudApi for CloudflareApi {
+    const KIND: &'static str = "cloudflare";
+    const HOST: &'static str = "api.cloudflare.com";
+    const SETTINGS: &'static [(&'static str, &'static str)] = &[("api_token", TOKEN)];
+    type Provider = CloudflareDnsProvider<ScriptedTransport>;
+
+    fn provider(
+        settings: &str,
+        transport: &ScriptedTransport,
+    ) -> Result<Self::Provider, Box<dyn std::error::Error>> {
+        Ok(CloudflareDnsProvider::with_transport(
+            toml::from_str(settings)?,
+            transport.clone(),
+        )?)
+    }
+
+    fn first_request() -> (Method, String) {
+        (Method::GET, zones_url(NAME))
+    }
+
+    fn expect_zone(transport: &ScriptedTransport) {
+        transport
+            .expect(
+                Method::GET,
+                &zones_url(NAME),
+                StatusCode::OK,
+                success(&json!([])),
+            )
+            .expect(
+                Method::GET,
+                &zones_url("example.com"),
+                StatusCode::OK,
+                success(&json!([{ "id": ZONE_ID, "name": "example.com", "status": "active" }])),
+            );
+    }
+
+    fn expect_present(transport: &ScriptedTransport, _: &[&Dns01TxtValue], value: &Dns01TxtValue) {
+        transport.expect(
+            Method::POST,
+            &records_url(ZONE_ID),
+            StatusCode::OK,
+            success(&json!({ "id": value.as_str() })),
+        );
+    }
+
+    fn expect_cleanup(transport: &ScriptedTransport, _: &[&Dns01TxtValue], value: &Dns01TxtValue) {
+        transport.expect(
+            Method::DELETE,
+            &record_url(value.as_str()),
+            StatusCode::OK,
+            success(&json!({ "id": value.as_str() })),
+        );
+    }
+
+    fn expect_cleanup_of_deleted(transport: &ScriptedTransport, value: &Dns01TxtValue) {
+        transport.expect(
+            Method::DELETE,
+            &record_url(value.as_str()),
+            StatusCode::NOT_FOUND,
+            failure(81044, "Record does not exist."),
+        );
+    }
+
+    fn expect_cleanup_of_unknown(transport: &ScriptedTransport, _: &Dns01TxtValue) {
+        transport.expect(
+            Method::GET,
+            &list_url(1),
+            StatusCode::OK,
+            page(&json!([]), 1, 0),
+        );
+    }
+
+    fn unauthorized() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::FORBIDDEN,
+            body: failure(10000, "Authentication error"),
+            message: "10000: Authentication error",
+        }
+    }
+
+    fn rate_limited() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: failure(
+                971,
+                "Please wait and consider throttling your request speed",
+            ),
+            message: "971: Please wait and consider throttling your request speed",
+        }
+    }
+
+    fn unavailable() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: failure(10013, "Service temporarily unavailable"),
+            message: "10013: Service temporarily unavailable",
+        }
+    }
+}
+
+contract_tests!(CloudflareApi);
 
 #[tokio::test]
 async fn present_finds_the_zone_and_creates_a_quoted_record() -> TestResult {
@@ -212,72 +320,6 @@ async fn an_identical_record_counts_as_published() -> TestResult {
     provider.cleanup(&name, &value).await?;
 
     assert_eq!(transport.remaining(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn cleanup_succeeds_when_the_record_is_already_gone() -> TestResult {
-    let (value, _) = values();
-    let transport = ScriptedTransport::default();
-    transport
-        .expect(
-            Method::POST,
-            &records_url(ZONE_ID),
-            StatusCode::OK,
-            success(&json!({ "id": RECORD_ID })),
-        )
-        .expect(
-            Method::DELETE,
-            &record_url(RECORD_ID),
-            StatusCode::NOT_FOUND,
-            failure(81044, "Record does not exist."),
-        )
-        .expect(
-            Method::GET,
-            &list_url(1),
-            StatusCode::OK,
-            page(&json!([]), 1, 0),
-        );
-    let provider = provider_in_zone(&transport)?;
-    let name = challenge_name()?;
-
-    provider.present(&name, &value).await?;
-    provider.cleanup(&name, &value).await?;
-    // Cleanup runs again after a failed or cancelled attempt, so it must be idempotent.
-    provider.cleanup(&name, &value).await?;
-
-    assert_eq!(transport.remaining(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn api_errors_report_the_code_and_message_but_not_the_token() -> TestResult {
-    let (value, _) = values();
-    let transport = ScriptedTransport::default();
-    transport.expect(
-        Method::POST,
-        &records_url(ZONE_ID),
-        StatusCode::FORBIDDEN,
-        failure(10000, "Authentication error"),
-    );
-    let provider = provider_in_zone(&transport)?;
-
-    let error = provider
-        .present(&challenge_name()?, &value)
-        .await
-        .expect_err("a rejected request must fail");
-
-    assert!(
-        matches!(
-            &error,
-            DnsError::Api { provider, status: 403, message }
-                if provider == "cloudflare" && message == "10000: Authentication error"
-        ),
-        "{error:?}"
-    );
-    let text = error_chain(&error);
-    assert!(!text.contains(TOKEN), "{text}");
-    assert_eq!(transport.remaining(), 0, "a client error is not retried");
     Ok(())
 }
 

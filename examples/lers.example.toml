@@ -57,7 +57,7 @@ remaining_percent = 33
 ari = "prefer"
 
 # DNS provider instances. See `lers dns list` for the possible `kind` values; `config` is passed to
-# the provider.
+# the provider, and `lers dns info <KIND>` lists the settings that a kind takes there.
 #
 # Any setting `<key>` in `config`, in any of its tables, can be kept in a separate file instead:
 # `<key>_file = "<path>"` sets `<key>` to the content of that file, without the line breaks at its

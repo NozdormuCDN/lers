@@ -1,10 +1,13 @@
 //! Development checks for the lers workspace, run as `cargo xtask <task>`.
 //!
-//! Each task runs the commands of a CI job from the workspace root and echoes every command
+//! Each check runs the commands of a CI job from the workspace root and echoes every command
 //! before it runs, so a local run reproduces CI step by step. The tests run with cargo-nextest,
-//! configured in `.config/nextest.toml`. `cargo xtask ci` runs every task that needs no Docker.
+//! configured in `.config/nextest.toml`. `cargo xtask ci` runs every check that needs no Docker.
+//! `cargo xtask new-provider` starts a new DNS provider of lers-dns.
 
 mod checks;
+mod dns_manifest;
+mod new_provider;
 mod pebble;
 mod step;
 mod task_error;
@@ -13,10 +16,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use crate::new_provider::Archetype;
 use crate::step::report;
 use crate::task_error::TaskError;
 
-/// Run the development checks of the lers workspace, as CI runs them
+/// Run the development checks of the lers workspace as CI runs them, or start a DNS provider
 #[derive(Debug, Parser)]
 #[command(name = "cargo xtask", bin_name = "cargo xtask")]
 struct Cli {
@@ -24,7 +28,7 @@ struct Cli {
     task: Task,
 }
 
-/// The tasks, one for each CI job, and `ci` for all of them that need no Docker.
+/// The tasks: one for each CI job, `ci` for all of them that need no Docker, and `new-provider`.
 #[derive(Debug, Subcommand)]
 enum Task {
     /// Format the workspace with rustfmt
@@ -59,6 +63,19 @@ enum Task {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         nextest_args: Vec<String>,
     },
+    /// Start a new DNS provider of lers-dns, with its contract tests
+    ///
+    /// Writes `crates/lers-dns/src/<KIND>_dns_provider.rs` and `crates/lers-dns/tests/<KIND>.rs`,
+    /// which work against a made-up JSON API until the real one replaces it, and prints the lines
+    /// that compile and register the provider.
+    NewProvider {
+        /// Kind name of the provider: lowercase ASCII letters and digits, starting with a letter
+        kind: String,
+        /// The record engine that the provider drives, which follows from how its API stores TXT
+        /// records
+        #[arg(long, value_enum)]
+        archetype: Archetype,
+    },
 }
 
 fn main() -> ExitCode {
@@ -72,6 +89,7 @@ fn main() -> ExitCode {
         Task::Deny => checks::deny(),
         Task::Ci => checks::ci(),
         Task::Pebble { nextest_args } => pebble::run(&nextest_args),
+        Task::NewProvider { kind, archetype } => new_provider::run(&kind, archetype),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

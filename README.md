@@ -53,8 +53,10 @@ renames and Unix signals.
 
 ## DNS providers
 
-Each DNS provider is a cargo feature of `lers-dns`, and the `lers` binary includes all of them;
-`lers dns list` shows the providers of a build.
+Each DNS provider is a cargo feature of `lers-dns`. Its `all-providers` feature turns on every
+provider, and the `lers` binary is built with it. `lers dns list` shows the providers of a build
+and the aliases of their kinds, and `lers dns info <KIND>` shows the settings of a kind: which ones
+are required, which hold credentials and what the others default to.
 
 | `kind` | Feature | DNS service | Credentials |
 |---|---|---|---|
@@ -82,6 +84,29 @@ configuration, names the recursive resolvers that look up the CNAME records, the
 servers instead of the system's. Where the name servers cannot be reached on port 53,
 `--dns-skip-propagation-check`, or `dns_propagation_check = false`, has the CA validate as soon as
 the provider has published the record.
+
+### Adding a DNS provider
+
+A provider is one module of `lers-dns` that drives one of two record engines: one for APIs that
+create and delete a TXT record per value, as Cloudflare's does, and one for APIs that replace the
+whole TXT record set of a name, as Route 53's does. The engines find and cache the zone, keep the
+other values of a name, retry rate limits and transient failures, and let cleanup run again. The
+`lers` binary picks up a new provider without a change of its own.
+
+```sh
+cargo xtask new-provider <KIND> --archetype crud    # or --archetype rrset
+```
+
+writes `crates/lers-dns/src/<KIND>_dns_provider.rs` and `crates/lers-dns/tests/<KIND>.rs`, which
+pass the shared contract tests against a made-up JSON API from the start. It then prints the lines
+to add to `crates/lers-dns/Cargo.toml`, which are the `provider-<KIND>` feature, its entry in
+`all-providers` and its test target, and to `crates/lers-dns/src/lib.rs`, which are the module and
+its line in `register_plugins!`. Replace the made-up API with the real one where the TODO comments
+point, and run `cargo xtask check-features`, which builds and tests `lers-dns` with each provider
+alone. The contract tests in `crates/lers-dns/tests/support/contract.rs` check what every cloud
+provider does: it builds from its settings, with credentials read from files and kept out of its
+`Debug` output; it sends its requests through the configured proxy; it keeps two values of one
+name; it cleans up a record that is gone; and it retries or reports API errors by their kind.
 
 ## Security baseline
 
@@ -186,7 +211,7 @@ every test and repeats the output of each failure at the end.
 |---|---|
 | `fmt [--check]` | `cargo fmt --all`, with `-- --check` |
 | `lint` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
-| `check-features` | `cargo clippy --all-targets -- -D warnings` and `cargo nextest run` for `lers-dns` with no provider, with each `provider-*` feature of its `Cargo.toml` alone and with all features; `cargo clippy --all-targets -- -D warnings` for every other package with no features and with all features, and for `lers-cli` with each feature alone; `cargo clippy -p lers-solver --lib -- -D warnings`, which builds `lers-dns` with no provider |
+| `check-features` | a check that the `all-providers` feature of `lers-dns` turns on each of its `provider-*` features; `cargo clippy --all-targets -- -D warnings` and `cargo nextest run` for `lers-dns` with no provider, with each `provider-*` feature of its `Cargo.toml` alone and with all features; `cargo clippy --all-targets -- -D warnings` for every other package with no features and with all features, and for `lers-cli` with each feature alone; `cargo clippy -p lers-solver --lib -- -D warnings`, which builds `lers-dns` with no provider |
 | `test [ARGS]` | `cargo nextest run --workspace --all-features [ARGS]`; `cargo test --workspace --doc --all-features`, because cargo-nextest does not run doctests; the smoke tests `cargo run --bin lers -- --help`, `cargo run --bin lers -- daemon --help` and `cargo run --bin lers -- daemon --check -c examples/lers.example.toml` |
 | `doc` | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` |
 | `deny` | `cargo deny check` |

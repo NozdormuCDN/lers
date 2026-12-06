@@ -3,25 +3,27 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request, Response};
+use http::{Method, Request, Response};
 use lers_http::{HttpTransport, ReqwestTransport};
 use lers_proto::{Dns01TxtValue, Fqdn};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zeroize::Zeroizing;
 
-use crate::cloud_api::{
-    self, Backoff, CallError, path_segment, query_string, send, txt_matches, zone_candidates,
-};
+use crate::bearer_signer;
+use crate::cloud_api::{self, Backoff, path_segment, query_string, send};
+use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
 use crate::config_error::ConfigError;
-use crate::created_records::CreatedRecords;
+use crate::crud_provider::{CrudProvider, CrudVendor, TxtRecord};
 use crate::dns_error::DnsError;
-use crate::dns_provider::DnsProvider;
+use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
+use crate::provider_delegation::delegate_dns_provider;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
+use crate::record_name_style::RecordNameStyle;
+use crate::vendor_error::{VendorError, VendorErrorKind};
 
 /// Provider kind name.
 const KIND: &str = "cloudflare";
@@ -76,17 +78,14 @@ fn default_timeout_secs() -> NonZeroU64 {
 /// Each value is a TXT record of its own, so a name can hold several values at once. Values are
 /// sent in double quotes, as Cloudflare asks for TXT content. Cleanup deletes the record that
 /// holds the value and leaves other values in place.
-pub struct CloudflareDnsProvider<T = ReqwestTransport> {
-    config: CloudflareDnsConfig,
-    transport: T,
-    created: CreatedRecords<CreatedRecord>,
+pub struct CloudflareDnsProvider<T: HttpTransport = ReqwestTransport> {
+    engine: CrudProvider<Cloudflare<T>>,
 }
 
-/// A record that this provider created.
-#[derive(Debug)]
-struct CreatedRecord {
-    zone_id: String,
-    record_id: String,
+/// The requests of Cloudflare API v4.
+struct Cloudflare<T> {
+    config: CloudflareDnsConfig,
+    transport: T,
 }
 
 impl CloudflareDnsProvider {
@@ -112,8 +111,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
     /// Returns [`DnsError::InvalidConfig`] if the token or the zone ID cannot be used in a
     /// request.
     pub fn with_transport(config: CloudflareDnsConfig, transport: T) -> Result<Self, DnsError> {
-        let token = config.api_token.expose_secret();
-        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        if !bearer_signer::is_valid_token(&config.api_token) {
             return Err(invalid_config(
                 "api_token",
                 "must be visible ASCII characters without spaces",
@@ -128,98 +126,33 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
             ));
         }
         Ok(Self {
-            config,
-            transport,
-            created: CreatedRecords::default(),
+            engine: CrudProvider::new(Cloudflare { config, transport }),
         })
     }
+}
 
-    /// Adds a TXT record that holds `value`.
-    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
-        let zone_id = self.zone_id(fqdn).await?;
-        let body = encode(&NewRecord {
-            kind: "TXT",
-            name: fqdn.without_trailing_dot(),
-            content: format!("\"{value}\""),
-            ttl: self.config.ttl,
-        })?;
-        let path = format!("/zones/{zone_id}/dns_records");
-        match self
-            .call::<Created>(&Method::POST, &path, Some(&body))
-            .await
-        {
-            Ok((created, _)) => {
-                let record_id = path_segment(&created.id, "record ID")?.to_owned();
-                self.created
-                    .insert(fqdn, value, CreatedRecord { zone_id, record_id });
-                Ok(())
-            }
-            // The value is already published, for example by an earlier attempt whose answer
-            // was lost; cleanup will find the record by its content.
-            Err(error) if error.code() == Some(IDENTICAL_RECORD_EXISTS) => Ok(()),
-            Err(error) => Err(error),
-        }
+impl<T: HttpTransport> CloudVendor for Cloudflare<T> {
+    const KIND: &'static str = KIND;
+    const RECORD_NAME_STYLE: RecordNameStyle = RecordNameStyle::FullFqdn;
+    /// The zone ID.
+    type Zone = String;
+
+    fn propagation(&self) -> Propagation {
+        cloud_vendor::propagation(self.config.ttl, self.config.propagation_timeout_secs)
     }
 
-    /// Deletes the TXT records that hold `value`.
-    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
-        if let Some(record) = self.created.take(fqdn, value) {
-            let result = self.delete(&record.zone_id, &record.record_id).await;
-            if result.is_err() {
-                self.created.insert(fqdn, value, record);
-            }
-            return result;
-        }
-        let zone_id = self.zone_id(fqdn).await?;
-        for record in self.txt_records(&zone_id, fqdn).await? {
-            if txt_matches(&record.content, value) {
-                self.delete(&zone_id, path_segment(&record.id, "record ID")?)
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Deletes one record; a record that no longer exists counts as deleted.
-    async fn delete(&self, zone_id: &str, record_id: &str) -> Result<(), CallError> {
-        let path = format!("/zones/{zone_id}/dns_records/{record_id}");
-        match self.call::<Value>(&Method::DELETE, &path, None).await {
-            Ok(_) | Err(CallError::Api { status: 404, .. }) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Lists the TXT records named `fqdn`.
-    async fn txt_records(&self, zone_id: &str, fqdn: &Fqdn) -> Result<Vec<DnsRecord>, CallError> {
-        let per_page = RECORDS_PER_PAGE.to_string();
-        let mut records = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let page_number = page.to_string();
-            let query = query_string(&[
-                ("type", "TXT"),
-                ("name.exact", fqdn.without_trailing_dot()),
-                ("per_page", &per_page),
-                ("page", &page_number),
-            ]);
-            let path = format!("/zones/{zone_id}/dns_records?{query}");
-            let (batch, info) = self
-                .call::<Vec<DnsRecord>>(&Method::GET, &path, None)
-                .await?;
-            let last = batch.is_empty() || info.is_none_or(|info| page >= info.total_pages);
-            records.extend(batch);
-            if last {
-                break;
-            }
-        }
-        Ok(records)
-    }
-
-    /// Returns the ID of the zone that holds `fqdn`.
-    async fn zone_id(&self, fqdn: &Fqdn) -> Result<String, CallError> {
+    async fn find_zone(
+        &self,
+        _: &Fqdn,
+        candidates: &[Fqdn],
+    ) -> Result<Option<ZoneMatch<String>>, VendorError> {
         if let Some(zone_id) = &self.config.zone_id {
-            return Ok(zone_id.clone());
+            return Ok(Some(ZoneMatch {
+                apex: None,
+                zone: zone_id.clone(),
+            }));
         }
-        for candidate in zone_candidates(fqdn) {
+        for candidate in candidates {
             let query = query_string(&[
                 ("name", candidate.without_trailing_dot()),
                 ("per_page", "50"),
@@ -229,7 +162,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
                 .await?;
             let mut matching: Vec<Zone> = zones
                 .into_iter()
-                .filter(|zone| Fqdn::try_new(&zone.name).is_ok_and(|name| name == candidate))
+                .filter(|zone| Fqdn::try_new(&zone.name).is_ok_and(|name| name == *candidate))
                 .collect();
             if matching.len() > 1 {
                 // The token may reach the same name in several accounts; only one of them can
@@ -238,9 +171,14 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
             }
             match matching.as_slice() {
                 [] => {}
-                [zone] => return Ok(path_segment(&zone.id, "zone ID")?.to_owned()),
+                [zone] => {
+                    return Ok(Some(ZoneMatch {
+                        apex: Some(candidate.clone()),
+                        zone: path_segment(&zone.id, "zone ID")?.to_owned(),
+                    }));
+                }
                 _ => {
-                    return Err(CallError::Dns(DnsError::Provider {
+                    return Err(VendorError::Dns(DnsError::Provider {
                         provider: KIND.to_owned(),
                         message: format!(
                             "the API token reaches several zones named `{candidate}`; set `zone_id`"
@@ -249,12 +187,78 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
                 }
             }
         }
-        Err(CallError::Dns(DnsError::ZoneNotFound {
-            provider: KIND.to_owned(),
-            name: fqdn.to_string(),
-        }))
+        Ok(None)
+    }
+}
+
+impl<T: HttpTransport> CrudVendor for Cloudflare<T> {
+    /// The record ID.
+    type Record = String;
+
+    async fn create_txt(
+        &self,
+        zone: &String,
+        _: &Fqdn,
+        name: &str,
+        value: &Dns01TxtValue,
+    ) -> Result<String, VendorError> {
+        let body = encode(&NewRecord {
+            kind: "TXT",
+            name,
+            content: format!("\"{value}\""),
+            ttl: self.config.ttl,
+        })?;
+        let path = format!("/zones/{zone}/dns_records");
+        let (created, _) = self
+            .call::<Created>(&Method::POST, &path, Some(&body))
+            .await?;
+        Ok(path_segment(&created.id, "record ID")?.to_owned())
     }
 
+    async fn list_txt(
+        &self,
+        zone: &String,
+        _: &Fqdn,
+        name: &str,
+    ) -> Result<Vec<TxtRecord<String>>, VendorError> {
+        let per_page = RECORDS_PER_PAGE.to_string();
+        let mut records = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let page_number = page.to_string();
+            let query = query_string(&[
+                ("type", "TXT"),
+                ("name.exact", name),
+                ("per_page", &per_page),
+                ("page", &page_number),
+            ]);
+            let path = format!("/zones/{zone}/dns_records?{query}");
+            let (batch, info) = self
+                .call::<Vec<DnsRecord>>(&Method::GET, &path, None)
+                .await?;
+            let last = batch.is_empty() || info.is_none_or(|info| page >= info.total_pages);
+            records.extend(batch.into_iter().map(|record| TxtRecord {
+                record: record.id,
+                content: record.content,
+            }));
+            if last {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    async fn delete_txt(&self, zone: &String, record: &String) -> Result<(), VendorError> {
+        let path = format!(
+            "/zones/{zone}/dns_records/{}",
+            path_segment(record, "record ID")?
+        );
+        self.call::<Value>(&Method::DELETE, &path, None)
+            .await
+            .map(drop)
+    }
+}
+
+impl<T: HttpTransport> Cloudflare<T> {
     /// Sends a request, retrying transient failures, and returns the `result` of the response
     /// with its paging information.
     async fn call<R: DeserializeOwned>(
@@ -262,7 +266,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
         method: &Method,
         path_and_query: &str,
         body: Option<&[u8]>,
-    ) -> Result<(R, Option<ResultInfo>), CallError> {
+    ) -> Result<(R, Option<ResultInfo>), VendorError> {
         let mut backoff = Backoff::default();
         loop {
             let request = self.request(method, path_and_query, body)?;
@@ -270,7 +274,11 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
                 .await
                 .and_then(|response| parse_response(&response))
             {
-                Err(error) => backoff.retry_after(error, CallError::is_transient).await?,
+                Err(error) => {
+                    backoff
+                        .retry_after(error, VendorError::is_retryable)
+                        .await?;
+                }
                 result => return result,
             }
         }
@@ -281,10 +289,8 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
         method: &Method,
         path_and_query: &str,
         body: Option<&[u8]>,
-    ) -> Result<Request<Vec<u8>>, CallError> {
-        let bearer = Zeroizing::new(format!("Bearer {}", self.config.api_token.expose_secret()));
-        let mut authorization = HeaderValue::from_str(&bearer).map_err(http::Error::from)?;
-        authorization.set_sensitive(true);
+    ) -> Result<Request<Vec<u8>>, VendorError> {
+        let authorization = bearer_signer::authorization(&self.config.api_token)?;
         let mut builder = Request::builder()
             .method(method.clone())
             .uri(format!("{API_BASE}{path_and_query}"))
@@ -297,49 +303,49 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
     }
 }
 
-impl<T> Debug for CloudflareDnsProvider<T> {
+impl<T: HttpTransport> Debug for CloudflareDnsProvider<T> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CloudflareDnsProvider")
-            .field("config", &self.config)
+            .field("config", &self.engine.vendor().config)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: HttpTransport> DnsProvider for CloudflareDnsProvider<T> {
-    fn name(&self) -> &str {
-        KIND
-    }
-
-    fn propagation(&self) -> Propagation {
-        let defaults = Propagation::default();
-        Propagation {
-            timeout: self
-                .config
-                .propagation_timeout_secs
-                .map_or(defaults.timeout, Duration::from_secs),
-            ttl: self.config.ttl,
-            ..defaults
-        }
-    }
-
-    async fn present(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
-        self.add(fqdn, value)
-            .await
-            .map_err(|error| error.into_dns_error(KIND))
-    }
-
-    async fn cleanup(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
-        self.remove(fqdn, value)
-            .await
-            .map_err(|error| error.into_dns_error(KIND))
-    }
-}
+delegate_dns_provider!(CloudflareDnsProvider);
 
 impl ConfigurableProvider for CloudflareDnsProvider {
     const KIND: &'static str = KIND;
     const DESCRIPTION: &'static str =
         "Cloudflare: manages TXT records through API v4 with an API token";
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::required(
+            "api_token",
+            "API token with the DNS:Edit permission on the zones, and Zone:Read to find a zone \
+             by name",
+        )
+        .secret(),
+        FieldSpec::optional(
+            "zone_id",
+            "ID of the zone that holds the records; found by name when unset",
+        ),
+        FieldSpec::optional(
+            "ttl",
+            "TTL of the TXT records, in seconds; 1 lets Cloudflare choose",
+        )
+        .with_default("120"),
+        FieldSpec::optional(
+            "timeout_secs",
+            "Timeout for a single API request, in seconds",
+        )
+        .with_default("30"),
+        FieldSpec::optional(
+            "propagation_timeout_secs",
+            "Maximum time, in seconds, to wait until every authoritative name server of the \
+             zone serves the record",
+        )
+        .with_default("120"),
+    ];
     type Config = CloudflareDnsConfig;
 
     fn from_config(config: Self::Config, options: &ProviderOptions) -> Result<Self, DnsError> {
@@ -407,17 +413,17 @@ struct Created {
 /// Returns the `result` of a successful response, or the error it reports.
 fn parse_response<R: DeserializeOwned>(
     response: &Response<Vec<u8>>,
-) -> Result<(R, Option<ResultInfo>), CallError> {
+) -> Result<(R, Option<ResultInfo>), VendorError> {
     let status = response.status().as_u16();
     let envelope: Envelope = serde_json::from_slice(response.body()).map_err(|error| {
-        CallError::unexpected(
+        VendorError::unexpected(
             status,
             &format!("the body is not an API v4 response: {error}"),
         )
     })?;
     if !response.status().is_success() || !envelope.success {
         let Some(first) = envelope.errors.first() else {
-            return Err(CallError::unexpected(
+            return Err(VendorError::unexpected(
                 status,
                 "the response reports a failure without an error",
             ));
@@ -427,20 +433,34 @@ fn parse_response<R: DeserializeOwned>(
             .iter()
             .map(|error| error.message.as_str())
             .collect();
-        return Err(CallError::api(
+        let code = first.code.to_string();
+        return Err(VendorError::api(
+            error_kind(status, &code),
             status,
-            first.code.to_string(),
+            code,
             &messages.join("; "),
         ));
     }
     let result = serde_json::from_value(envelope.result.unwrap_or(Value::Null))
-        .map_err(|error| CallError::unexpected(status, &format!("unexpected result: {error}")))?;
+        .map_err(|error| VendorError::unexpected(status, &format!("unexpected result: {error}")))?;
     Ok((result, envelope.result_info))
 }
 
-fn encode(body: &impl Serialize) -> Result<Vec<u8>, CallError> {
+/// Returns what an error response means: an identical record, a missing record or zone, or
+/// what the status says.
+fn error_kind(status: u16, code: &str) -> VendorErrorKind {
+    if code == IDENTICAL_RECORD_EXISTS {
+        VendorErrorKind::Conflict
+    } else if status == 404 {
+        VendorErrorKind::NotFound
+    } else {
+        VendorErrorKind::from_status(status)
+    }
+}
+
+fn encode(body: &impl Serialize) -> Result<Vec<u8>, VendorError> {
     serde_json::to_vec(body).map_err(|error| {
-        CallError::Dns(DnsError::Provider {
+        VendorError::Dns(DnsError::Provider {
             provider: KIND.to_owned(),
             message: format!("cannot encode the request body: {error}"),
         })
