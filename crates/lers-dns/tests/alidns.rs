@@ -13,6 +13,7 @@ use lers_dns::{
 use lers_proto::{Dns01TxtValue, Fqdn};
 use serde_json::{Value, json};
 
+use crate::support::contract::{CloudApi, ErrorReply, contract_tests};
 use crate::support::{ScriptedTransport, TestResult, challenge_name, error_chain, values};
 
 const API: &str = "https://alidns.aliyuncs.com/";
@@ -137,6 +138,116 @@ fn expect_example_com(transport: &ScriptedTransport) {
         );
 }
 
+/// The Alidns API, as the contract tests script it. The ID of the record that holds a value is
+/// the value itself.
+struct AlidnsApi;
+
+impl CloudApi for AlidnsApi {
+    const KIND: &'static str = "alidns";
+    const HOST: &'static str = "alidns.aliyuncs.com";
+    const SETTINGS: &'static [(&'static str, &'static str)] = &[
+        ("access_key_id", ACCESS_KEY_ID),
+        ("access_key_secret", ACCESS_KEY_SECRET),
+    ];
+    type Provider = AlibabaDnsProvider<ScriptedTransport>;
+
+    fn provider(
+        settings: &str,
+        transport: &ScriptedTransport,
+    ) -> Result<Self::Provider, Box<dyn std::error::Error>> {
+        Ok(AlibabaDnsProvider::with_transport(
+            toml::from_str(settings)?,
+            transport.clone(),
+        )?)
+    }
+
+    fn first_request() -> (Method, String) {
+        (
+            Method::POST,
+            describe_domains_url("_acme-challenge.example.com"),
+        )
+    }
+
+    fn expect_zone(transport: &ScriptedTransport) {
+        expect_example_com(transport);
+    }
+
+    fn expect_present(transport: &ScriptedTransport, _: &[&Dns01TxtValue], value: &Dns01TxtValue) {
+        transport.expect(
+            Method::POST,
+            &add_url("example.com", value),
+            StatusCode::OK,
+            record_id(value.as_str()),
+        );
+    }
+
+    fn expect_cleanup(transport: &ScriptedTransport, _: &[&Dns01TxtValue], value: &Dns01TxtValue) {
+        transport.expect(
+            Method::POST,
+            &delete_url(value.as_str()),
+            StatusCode::OK,
+            record_id(value.as_str()),
+        );
+    }
+
+    fn expect_cleanup_of_deleted(transport: &ScriptedTransport, value: &Dns01TxtValue) {
+        transport.expect(
+            Method::POST,
+            &delete_url(value.as_str()),
+            StatusCode::BAD_REQUEST,
+            error(
+                "DomainRecordNotBelongToUser",
+                "The DNS record does not exist or you are not authorized to operate on it.",
+            ),
+        );
+    }
+
+    fn expect_cleanup_of_unknown(transport: &ScriptedTransport, _: &Dns01TxtValue) {
+        transport.expect(
+            Method::POST,
+            &list_url(1),
+            StatusCode::OK,
+            records(&[], 1, 0),
+        );
+    }
+
+    fn unauthorized() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::NOT_FOUND,
+            body: error(
+                "InvalidAccessKeyId.NotFound",
+                "Specified access key is not found.",
+            ),
+            message: "InvalidAccessKeyId.NotFound: Specified access key is not found.",
+        }
+    }
+
+    fn rate_limited() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::BAD_REQUEST,
+            body: error(
+                "Throttling.User",
+                "Request was denied due to user flow control.",
+            ),
+            message: "Throttling.User: Request was denied due to user flow control.",
+        }
+    }
+
+    fn unavailable() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: error(
+                "ServiceUnavailable",
+                "The request has failed due to a temporary failure of the server.",
+            ),
+            message: "ServiceUnavailable: \
+                      The request has failed due to a temporary failure of the server.",
+        }
+    }
+}
+
+contract_tests!(AlidnsApi);
+
 #[tokio::test]
 async fn present_finds_the_domain_and_sends_signed_requests() -> TestResult {
     let (value, _) = values();
@@ -252,119 +363,6 @@ async fn a_duplicate_record_counts_as_published() -> TestResult {
     provider.present(&challenge_name()?, &value).await?;
 
     assert_eq!(transport.remaining(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn cleanup_succeeds_when_the_record_is_already_gone() -> TestResult {
-    let (value, _) = values();
-    let transport = ScriptedTransport::default();
-    expect_example_com(&transport);
-    transport
-        .expect(
-            Method::POST,
-            &add_url("example.com", &value),
-            StatusCode::OK,
-            record_id(RECORD_ID),
-        )
-        .expect(
-            Method::POST,
-            &delete_url(RECORD_ID),
-            StatusCode::BAD_REQUEST,
-            error(
-                "DomainRecordNotBelongToUser",
-                "The DNS record does not exist or you are not authorized to operate on it.",
-            ),
-        )
-        // The second cleanup has no record ID and lists the records, in the zone that
-        // presenting found.
-        .expect(
-            Method::POST,
-            &list_url(1),
-            StatusCode::OK,
-            records(&[], 1, 0),
-        );
-    let provider = provider(&transport)?;
-    let name = challenge_name()?;
-
-    provider.present(&name, &value).await?;
-    provider.cleanup(&name, &value).await?;
-    // Cleanup runs again after a failed or cancelled attempt, so it must be idempotent.
-    provider.cleanup(&name, &value).await?;
-
-    assert_eq!(transport.remaining(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn api_errors_report_the_code_and_message_but_not_the_secret() -> TestResult {
-    let (value, _) = values();
-    let transport = ScriptedTransport::default();
-    transport.expect(
-        Method::POST,
-        &describe_domains_url("_acme-challenge.example.com"),
-        StatusCode::NOT_FOUND,
-        error(
-            "InvalidAccessKeyId.NotFound",
-            "Specified access key is not found.",
-        ),
-    );
-    let provider = provider(&transport)?;
-
-    let error = provider
-        .present(&challenge_name()?, &value)
-        .await
-        .expect_err("a rejected request must fail");
-
-    assert!(
-        matches!(
-            &error,
-            DnsError::Api { provider, status: 404, message }
-                if provider == "alidns"
-                    && message == "InvalidAccessKeyId.NotFound: Specified access key is not found."
-        ),
-        "{error:?}"
-    );
-    let text = error_chain(&error);
-    assert!(!text.contains(ACCESS_KEY_SECRET), "{text}");
-    assert_eq!(transport.remaining(), 0, "a client error is not retried");
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn throttling_and_transient_failures_are_retried() -> TestResult {
-    let (value, _) = values();
-    let first_lookup = describe_domains_url("_acme-challenge.example.com");
-    let transport = ScriptedTransport::default();
-    transport
-        .expect(
-            Method::POST,
-            &first_lookup,
-            StatusCode::BAD_REQUEST,
-            error(
-                "Throttling.User",
-                "Request was denied due to user flow control.",
-            ),
-        )
-        .fail(Method::POST, &first_lookup);
-    expect_example_com(&transport);
-    transport.expect(
-        Method::POST,
-        &add_url("example.com", &value),
-        StatusCode::OK,
-        record_id(RECORD_ID),
-    );
-    let provider = provider(&transport)?;
-    let started = tokio::time::Instant::now();
-
-    provider.present(&challenge_name()?, &value).await?;
-
-    assert_eq!(transport.remaining(), 0);
-    assert_eq!(
-        started.elapsed(),
-        Duration::from_secs(3),
-        "waits 1 s, then 2 s"
-    );
     Ok(())
 }
 

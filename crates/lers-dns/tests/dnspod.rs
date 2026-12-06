@@ -9,9 +9,10 @@ use lers_dns::{
     DnsError, DnsProvider, DnspodDnsConfig, DnspodDnsProvider, ProviderConfig, ProviderOptions,
     ProviderRegistry,
 };
-use lers_proto::Fqdn;
+use lers_proto::{Dns01TxtValue, Fqdn};
 use serde_json::{Value, json};
 
+use crate::support::contract::{CloudApi, ErrorReply, contract_tests};
 use crate::support::{
     Recorded, ScriptedTransport, TestResult, challenge_name, error_chain, values,
 };
@@ -104,6 +105,97 @@ fn actions(requests: &[Recorded]) -> Result<Vec<String>, Box<dyn std::error::Err
 fn body(request: &Recorded) -> Result<Value, serde_json::Error> {
     serde_json::from_slice(&request.body)
 }
+
+/// The DNSPod API, as the contract tests script it. Every request goes to the one endpoint of
+/// the API, so the records of all values can have one ID.
+struct DnspodApi;
+
+impl CloudApi for DnspodApi {
+    const KIND: &'static str = "dnspod";
+    const HOST: &'static str = "dnspod.tencentcloudapi.com";
+    const SETTINGS: &'static [(&'static str, &'static str)] =
+        &[("secret_id", SECRET_ID), ("secret_key", SECRET_KEY)];
+    type Provider = DnspodDnsProvider<ScriptedTransport>;
+
+    fn provider(
+        settings: &str,
+        transport: &ScriptedTransport,
+    ) -> Result<Self::Provider, Box<dyn std::error::Error>> {
+        Ok(DnspodDnsProvider::with_transport(
+            toml::from_str(settings)?,
+            transport.clone(),
+        )?)
+    }
+
+    fn first_request() -> (Method, String) {
+        (Method::POST, API.to_owned())
+    }
+
+    fn expect_zone(transport: &ScriptedTransport) {
+        expect(transport, domain_list(&[(DOMAIN_ID, "example.com")]));
+    }
+
+    fn expect_present(transport: &ScriptedTransport, _: &[&Dns01TxtValue], _: &Dns01TxtValue) {
+        expect(transport, reply(json!({ "RecordId": RECORD_ID })));
+    }
+
+    fn expect_cleanup(transport: &ScriptedTransport, _: &[&Dns01TxtValue], _: &Dns01TxtValue) {
+        expect(transport, reply(json!({})));
+    }
+
+    fn expect_cleanup_of_deleted(transport: &ScriptedTransport, _: &Dns01TxtValue) {
+        expect(
+            transport,
+            error(
+                "InvalidParameter.RecordIdInvalid",
+                "The record ID is invalid.",
+            ),
+        );
+    }
+
+    fn expect_cleanup_of_unknown(transport: &ScriptedTransport, _: &Dns01TxtValue) {
+        expect(
+            transport,
+            error(
+                "ResourceNotFound.NoDataOfRecord",
+                "No records exist under the domain name.",
+            ),
+        );
+    }
+
+    fn unauthorized() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::OK,
+            body: error(
+                "AuthFailure.SignatureFailure",
+                "The provided credentials could not be validated.",
+            ),
+            message: "AuthFailure.SignatureFailure: \
+                      The provided credentials could not be validated.",
+        }
+    }
+
+    fn rate_limited() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::OK,
+            body: error(
+                "RequestLimitExceeded",
+                "The request frequency exceeds the limit.",
+            ),
+            message: "RequestLimitExceeded: The request frequency exceeds the limit.",
+        }
+    }
+
+    fn unavailable() -> ErrorReply {
+        ErrorReply {
+            status: StatusCode::OK,
+            body: error("InternalError", "An internal error occurred."),
+            message: "InternalError: An internal error occurred.",
+        }
+    }
+}
+
+contract_tests!(DnspodApi);
 
 #[tokio::test]
 async fn present_and_cleanup_send_signed_requests() -> TestResult {
@@ -246,107 +338,6 @@ async fn a_duplicate_record_counts_as_published() -> TestResult {
     provider.present(&challenge_name()?, &value).await?;
 
     assert_eq!(transport.remaining(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn cleanup_succeeds_when_the_record_is_already_gone() -> TestResult {
-    let (value, _) = values();
-    let transport = ScriptedTransport::default();
-    expect(&transport, domain_list(&[(DOMAIN_ID, "example.com")]));
-    expect(&transport, reply(json!({ "RecordId": RECORD_ID })));
-    expect(
-        &transport,
-        error(
-            "InvalidParameter.RecordIdInvalid",
-            "The record ID is invalid.",
-        ),
-    );
-    // The second cleanup has no record ID and lists the records, in the domain that presenting
-    // found.
-    expect(
-        &transport,
-        error(
-            "ResourceNotFound.NoDataOfRecord",
-            "No records exist under the domain name.",
-        ),
-    );
-    let provider = provider(&transport)?;
-    let name = challenge_name()?;
-
-    provider.present(&name, &value).await?;
-    provider.cleanup(&name, &value).await?;
-    // Cleanup runs again after a failed or cancelled attempt, so it must be idempotent.
-    provider.cleanup(&name, &value).await?;
-
-    assert_eq!(transport.remaining(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn api_errors_report_the_code_and_message_but_not_the_secret() -> TestResult {
-    let (value, _) = values();
-    let transport = ScriptedTransport::default();
-    expect(
-        &transport,
-        error(
-            "AuthFailure.SignatureFailure",
-            "The provided credentials could not be validated.",
-        ),
-    );
-    let provider = provider(&transport)?;
-
-    let error = provider
-        .present(&challenge_name()?, &value)
-        .await
-        .expect_err("a rejected request must fail");
-
-    assert!(
-        matches!(
-            &error,
-            DnsError::Api { provider, status: 200, message }
-                if provider == "dnspod"
-                    && message
-                        == "AuthFailure.SignatureFailure: \
-                            The provided credentials could not be validated."
-        ),
-        "{error:?}"
-    );
-    let text = error_chain(&error);
-    assert!(!text.contains(SECRET_KEY), "{text}");
-    assert_eq!(
-        transport.remaining(),
-        0,
-        "an authentication error is not retried"
-    );
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn rate_limits_and_transient_failures_are_retried() -> TestResult {
-    let (value, _) = values();
-    let transport = ScriptedTransport::default();
-    expect(
-        &transport,
-        error(
-            "RequestLimitExceeded",
-            "The request frequency exceeds the limit.",
-        ),
-    );
-    transport.fail(Method::POST, API);
-    expect(&transport, domain_list(&[(DOMAIN_ID, "example.com")]));
-    expect(&transport, reply(json!({ "RecordId": RECORD_ID })));
-    let provider = provider(&transport)?;
-    let started = tokio::time::Instant::now();
-
-    provider.present(&challenge_name()?, &value).await?;
-
-    assert_eq!(transport.remaining(), 0);
-    assert_eq!(
-        started.elapsed(),
-        Duration::from_secs(3),
-        "waits 1 s, then 2 s"
-    );
     Ok(())
 }
 
