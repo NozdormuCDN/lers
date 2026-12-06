@@ -225,7 +225,7 @@ mod {module};
     \"{feature}\" => {module}::{{{type_prefix}DnsProvider, {type_prefix}DnsConfig}},
 
 3. Replace the made-up API with the real one where the TODO comments of both files point, and
-   describe the provider in the DNS providers table of README.md:
+   describe the provider in the DNS providers tables of README.md and README.zh-Hans.md:
 
 | `{kind}` | `{feature}` | TODO | TODO |
 
