@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 use crate::cloud_api::{
-    self, Backoff, CallError, path_segment, query_string, send, txt_matches, zone_candidates,
+    self, Backoff, path_segment, query_string, send, txt_matches, zone_candidates,
 };
 use crate::config_error::ConfigError;
 use crate::dns_error::DnsError;
@@ -26,6 +26,7 @@ use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
 use crate::request_signing::{CanonicalRequest, sha256_hex};
 use crate::sigv4_signer;
+use crate::vendor_error::{VendorError, VendorErrorKind};
 
 /// Provider kind name.
 const KIND: &str = "route53";
@@ -55,8 +56,10 @@ const IN_SYNC: &str = "INSYNC";
 /// Error code of a change batch that does not fit the current records, for example because
 /// another client changed them after they were read.
 const INVALID_CHANGE_BATCH: &str = "InvalidChangeBatch";
-/// Error codes that ask to try again later.
-const RETRYABLE: [&str; 2] = ["PriorRequestNotComplete", "Throttling"];
+/// Error code of a rate limit.
+const THROTTLING: &str = "Throttling";
+/// Error code of a request made while an earlier change is still being applied.
+const PRIOR_REQUEST_NOT_COMPLETE: &str = "PriorRequestNotComplete";
 
 /// Configuration for the Amazon Route 53 provider.
 #[derive(Clone, Debug, Deserialize)]
@@ -292,7 +295,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
     }
 
     /// Adds `value` to the TXT record set of `fqdn`, and waits until the change is in sync.
-    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
+    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
         let zone_id = self.hosted_zone_id(fqdn).await?;
         let change = self
             .change(&zone_id, fqdn, Edit::Add(value, self.config.ttl))
@@ -304,7 +307,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
             return tokio::time::timeout(timeout, self.wait_until_in_sync(&change.id))
                 .await
                 .unwrap_or_else(|_| {
-                    Err(CallError::Dns(DnsError::Timeout {
+                    Err(VendorError::Dns(DnsError::Timeout {
                         provider: KIND.to_owned(),
                         timeout,
                     }))
@@ -314,7 +317,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
     }
 
     /// Removes `value` from the TXT record set of `fqdn`.
-    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
+    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
         let zone_id = self.hosted_zone_id(fqdn).await?;
         self.change(&zone_id, fqdn, Edit::Remove(value)).await?;
         Ok(())
@@ -331,7 +334,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
         zone_id: &str,
         fqdn: &Fqdn,
         edit: Edit<'_>,
-    ) -> Result<Option<ChangeInfo>, CallError> {
+    ) -> Result<Option<ChangeInfo>, VendorError> {
         let _changing = self.changing.lock().await;
         let path = format!("{API_PATH}/hostedzone/{zone_id}/rrset/");
         let mut backoff = Backoff::default();
@@ -349,7 +352,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
                 Ok(change) => return Ok(Some(change)),
                 Err(error) => {
                     backoff
-                        .retry_after(error, |error| error.code() == Some(INVALID_CHANGE_BATCH))
+                        .retry_after(error, |error| error.kind() == VendorErrorKind::Conflict)
                         .await?;
                 }
             }
@@ -361,7 +364,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
         &self,
         zone_id: &str,
         fqdn: &Fqdn,
-    ) -> Result<Option<TxtRecordSet>, CallError> {
+    ) -> Result<Option<TxtRecordSet>, VendorError> {
         let path = format!("{API_PATH}/hostedzone/{zone_id}/rrset");
         // The list starts at the first record set whose name and type do not come before these
         // in the order of the list: the TXT record set of `fqdn`, if it exists.
@@ -394,7 +397,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
 
     /// Returns the ID of the hosted zone that holds `fqdn`: the configured one, or else the
     /// public hosted zone whose name is the longest suffix of `fqdn`.
-    async fn hosted_zone_id(&self, fqdn: &Fqdn) -> Result<String, CallError> {
+    async fn hosted_zone_id(&self, fqdn: &Fqdn) -> Result<String, VendorError> {
         if let Some(id) = &self.hosted_zone_id {
             return Ok(id.clone());
         }
@@ -422,7 +425,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
                 return Ok(path_segment(id, "hosted zone ID")?.to_owned());
             }
         }
-        Err(CallError::Dns(DnsError::ZoneNotFound {
+        Err(VendorError::Dns(DnsError::ZoneNotFound {
             provider: KIND.to_owned(),
             name: fqdn.to_string(),
         }))
@@ -430,7 +433,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
 
     /// Checks the change `id` every [`CHANGE_POLLING_INTERVAL`] until Route 53 reports that all
     /// of its name servers have applied it.
-    async fn wait_until_in_sync(&self, id: &str) -> Result<(), CallError> {
+    async fn wait_until_in_sync(&self, id: &str) -> Result<(), VendorError> {
         let id = id.strip_prefix("/change/").unwrap_or(id);
         let path = format!("{API_PATH}/change/{}", path_segment(id, "change ID")?);
         loop {
@@ -453,7 +456,7 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
         query: &str,
         body: &[u8],
         read: impl Fn(Node<'_, '_>) -> Option<R>,
-    ) -> Result<R, CallError> {
+    ) -> Result<R, VendorError> {
         let mut backoff = Backoff::default();
         loop {
             let request = signed_request(
@@ -469,7 +472,11 @@ impl<T: HttpTransport> Route53DnsProvider<T> {
                 .await
                 .and_then(|response| parse_response(&response, &read))
             {
-                Err(error) => backoff.retry_after(error, is_retryable).await?,
+                Err(error) => {
+                    backoff
+                        .retry_after(error, VendorError::is_retryable)
+                        .await?;
+                }
                 result => return result,
             }
         }
@@ -583,7 +590,7 @@ fn signed_request(
     query: &str,
     body: Vec<u8>,
     now: OffsetDateTime,
-) -> Result<Request<Vec<u8>>, CallError> {
+) -> Result<Request<Vec<u8>>, VendorError> {
     let amz_date = sigv4_signer::amz_date(now);
     let mut headers = BTreeMap::from([("host", host), ("x-amz-date", amz_date.as_str())]);
     if !body.is_empty() {
@@ -675,10 +682,17 @@ fn push_escaped(xml: &mut String, text: &str) {
     }
 }
 
-/// Whether a failed call is worth repeating: transient failures, rate limits, and changes that
-/// Route 53 accepts only once it has finished the previous one.
-fn is_retryable(error: &CallError) -> bool {
-    error.is_transient() || error.code().is_some_and(|code| RETRYABLE.contains(&code))
+/// Returns what an error response means: a change batch that does not fit the current records,
+/// a rate limit, a change sent before the previous one is applied, a hosted zone or change that
+/// does not exist, or what the status says.
+fn error_kind(status: u16, code: &str) -> VendorErrorKind {
+    match code {
+        INVALID_CHANGE_BATCH => VendorErrorKind::Conflict,
+        THROTTLING => VendorErrorKind::RateLimited,
+        PRIOR_REQUEST_NOT_COMPLETE => VendorErrorKind::Transient,
+        _ if status == 404 => VendorErrorKind::NotFound,
+        _ => VendorErrorKind::from_status(status),
+    }
 }
 
 /// Returns what `read` finds in the root element of the XML body of a response, or the error
@@ -686,16 +700,21 @@ fn is_retryable(error: &CallError) -> bool {
 fn parse_response<R>(
     response: &Response<Vec<u8>>,
     read: impl FnOnce(Node<'_, '_>) -> Option<R>,
-) -> Result<R, CallError> {
+) -> Result<R, VendorError> {
     let status = response.status().as_u16();
-    let unexpected = |reason: &str| CallError::unexpected(status, reason);
+    let unexpected = |reason: &str| VendorError::unexpected(status, reason);
     let text = str::from_utf8(response.body())
         .map_err(|error| unexpected(&format!("the body is not UTF-8: {error}")))?;
     let document = Document::parse(text)
         .map_err(|error| unexpected(&format!("the body is not XML: {error}")))?;
     let root = document.root_element();
     if let Some((code, message)) = read_error(root) {
-        return Err(CallError::api(status, code, &message));
+        return Err(VendorError::api(
+            error_kind(status, code),
+            status,
+            code,
+            &message,
+        ));
     }
     if !response.status().is_success() {
         return Err(unexpected("the request failed without an error document"));
@@ -838,8 +857,8 @@ fn is_region(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn provider_error(message: String) -> CallError {
-    CallError::Dns(DnsError::Provider {
+fn provider_error(message: String) -> VendorError {
+    VendorError::Dns(DnsError::Provider {
         provider: KIND.to_owned(),
         message,
     })
@@ -1020,11 +1039,12 @@ mod tests {
         )
         .expect_err("the request failed");
         assert!(
-            matches!(&throttled, CallError::Api { status: 400, code, message }
+            matches!(&throttled, VendorError::Api { status: 400, code, message, .. }
                 if code == "Throttling" && message == "Rate exceeded"),
             "{throttled:?}"
         );
-        assert!(is_retryable(&throttled));
+        assert_eq!(throttled.kind(), VendorErrorKind::RateLimited);
+        assert!(throttled.is_retryable());
 
         let conflict = parse_response(
             &response(
@@ -1039,11 +1059,12 @@ mod tests {
         )
         .expect_err("the batch was rejected");
         assert!(
-            matches!(&conflict, CallError::Api { status: 400, code, message }
+            matches!(&conflict, VendorError::Api { status: 400, code, message, .. }
                 if code == INVALID_CHANGE_BATCH && message.ends_with("but it already exists")),
             "{conflict:?}"
         );
-        assert!(!is_retryable(&conflict));
+        assert_eq!(conflict.kind(), VendorErrorKind::Conflict);
+        assert!(!conflict.is_retryable());
 
         let gateway = parse_response(
             &response(
@@ -1054,10 +1075,10 @@ mod tests {
         )
         .expect_err("the request failed");
         assert!(
-            matches!(gateway, CallError::UnexpectedResponse { status: 502, .. }),
+            matches!(gateway, VendorError::UnexpectedResponse { status: 502, .. }),
             "{gateway:?}"
         );
-        assert!(is_retryable(&gateway));
+        assert!(gateway.is_retryable());
 
         for body in [
             "{}",
@@ -1068,7 +1089,7 @@ mod tests {
             let error = parse_response(&response(StatusCode::OK, body), read_change_info)
                 .expect_err("the body is not a change");
             assert!(
-                matches!(error, CallError::UnexpectedResponse { status: 200, .. }),
+                matches!(error, VendorError::UnexpectedResponse { status: 200, .. }),
                 "{body}: {error:?}"
             );
         }

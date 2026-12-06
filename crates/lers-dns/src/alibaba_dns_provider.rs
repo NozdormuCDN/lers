@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 
 use crate::acs3_signer;
 use crate::cloud_api::{
-    self, Backoff, CallError, host_record, query_string, send, txt_matches, zone_candidates,
+    self, Backoff, host_record, query_string, send, txt_matches, zone_candidates,
 };
 use crate::config_error::ConfigError;
 use crate::created_records::CreatedRecords;
@@ -26,6 +26,7 @@ use crate::propagation::Propagation;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
 use crate::request_signing::{CanonicalRequest, EMPTY_BODY_SHA256, hex};
+use crate::vendor_error::{VendorError, VendorErrorKind};
 
 /// Provider kind name.
 const KIND: &str = "alidns";
@@ -160,7 +161,7 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
     }
 
     /// Adds a TXT record that holds `value`.
-    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
+    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
         let name = self.domain_record_name(fqdn).await?;
         let ttl = self.config.ttl.to_string();
         let params = [
@@ -177,13 +178,13 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
             }
             // The value is already published, for example by an earlier attempt whose answer
             // was lost; cleanup will find the record by its value.
-            Err(error) if error.code() == Some(RECORD_EXISTS) => Ok(()),
+            Err(error) if error.kind() == VendorErrorKind::Conflict => Ok(()),
             Err(error) => Err(error),
         }
     }
 
     /// Deletes the TXT records that hold `value`.
-    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
+    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
         if let Some(record_id) = self.created.take(fqdn, value) {
             let result = self.delete(&record_id).await;
             if result.is_err() {
@@ -201,11 +202,11 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
     }
 
     /// Deletes one record; a record that no longer exists counts as deleted.
-    async fn delete(&self, record_id: &str) -> Result<(), CallError> {
+    async fn delete(&self, record_id: &str) -> Result<(), VendorError> {
         let params = [("RecordId", record_id)];
         match self.call::<IgnoredAny>("DeleteDomainRecord", &params).await {
             Ok(_) => Ok(()),
-            Err(error) if error.code().is_some_and(|code| RECORD_GONE.contains(&code)) => Ok(()),
+            Err(error) if error.kind() == VendorErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -215,7 +216,7 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
         &self,
         domain_name: &str,
         fqdn: &Fqdn,
-    ) -> Result<Vec<DomainRecord>, CallError> {
+    ) -> Result<Vec<DomainRecord>, VendorError> {
         let page_size = PAGE_SIZE.to_string();
         let mut records = Vec::new();
         for page in 1..=MAX_PAGES {
@@ -238,7 +239,7 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
     }
 
     /// Finds the domain of the account that holds `fqdn`, and the host record of `fqdn` in it.
-    async fn domain_record_name(&self, fqdn: &Fqdn) -> Result<DomainRecordName, CallError> {
+    async fn domain_record_name(&self, fqdn: &Fqdn) -> Result<DomainRecordName, VendorError> {
         for candidate in zone_candidates(fqdn) {
             let Some(host_record) = host_record(fqdn, &candidate) else {
                 continue;
@@ -263,7 +264,7 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
                 });
             }
         }
-        Err(CallError::Dns(DnsError::ZoneNotFound {
+        Err(VendorError::Dns(DnsError::ZoneNotFound {
             provider: KIND.to_owned(),
             name: fqdn.to_string(),
         }))
@@ -274,7 +275,7 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
         &self,
         action: &str,
         params: &[(&str, &str)],
-    ) -> Result<R, CallError> {
+    ) -> Result<R, VendorError> {
         let mut pairs = params.to_vec();
         pairs.push(("Lang", "en"));
         let query = query_string(&pairs);
@@ -291,7 +292,11 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
                 .await
                 .and_then(|response| parse_response(&response))
             {
-                Err(error) => backoff.retry_after(error, is_retryable).await?,
+                Err(error) => {
+                    backoff
+                        .retry_after(error, VendorError::is_retryable)
+                        .await?;
+                }
                 result => return result,
             }
         }
@@ -386,7 +391,7 @@ fn signed_request(
     query: &str,
     now: OffsetDateTime,
     nonce: &str,
-) -> Result<Request<Vec<u8>>, CallError> {
+) -> Result<Request<Vec<u8>>, VendorError> {
     let date = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         now.year(),
@@ -430,10 +435,10 @@ fn signed_request(
 }
 
 /// Returns a random nonce for `x-acs-signature-nonce`.
-fn nonce() -> Result<String, CallError> {
+fn nonce() -> Result<String, VendorError> {
     let mut bytes = [0; 16];
     rand::fill(&mut bytes).map_err(|_| {
-        CallError::Dns(DnsError::Provider {
+        VendorError::Dns(DnsError::Provider {
             provider: KIND.to_owned(),
             message: "cannot generate a request nonce".to_owned(),
         })
@@ -441,12 +446,19 @@ fn nonce() -> Result<String, CallError> {
     Ok(hex(&bytes))
 }
 
-/// Whether a failed call is worth repeating: transient failures and throttling.
-fn is_retryable(error: &CallError) -> bool {
-    error.is_transient()
-        || error
-            .code()
-            .is_some_and(|code| code.starts_with("Throttling"))
+/// Returns what an error response means, by its code and otherwise by its status.
+fn error_kind(status: u16, code: &str) -> VendorErrorKind {
+    if code == RECORD_EXISTS {
+        VendorErrorKind::Conflict
+    } else if RECORD_GONE.contains(&code) {
+        VendorErrorKind::NotFound
+    } else if code.starts_with("Throttling") {
+        VendorErrorKind::RateLimited
+    } else if code.starts_with("InvalidAccessKeyId") {
+        VendorErrorKind::Unauthorized
+    } else {
+        VendorErrorKind::from_status(status)
+    }
 }
 
 /// Error response of the API.
@@ -511,16 +523,21 @@ struct DomainRecord {
 }
 
 /// Returns the body of a successful response, or the error that the response reports.
-fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R, CallError> {
+fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R, VendorError> {
     let status = response.status().as_u16();
     if response.status().is_success() {
         return serde_json::from_slice(response.body()).map_err(|error| {
-            CallError::unexpected(status, &format!("unexpected response body: {error}"))
+            VendorError::unexpected(status, &format!("unexpected response body: {error}"))
         });
     }
     match serde_json::from_slice::<ErrorBody>(response.body()) {
-        Ok(error) => Err(CallError::api(status, error.code, &error.message)),
-        Err(_) => Err(CallError::unexpected(
+        Ok(error) => Err(VendorError::api(
+            error_kind(status, &error.code),
+            status,
+            error.code,
+            &error.message,
+        )),
+        Err(_) => Err(VendorError::unexpected(
             status,
             "the error response is not an API error",
         )),

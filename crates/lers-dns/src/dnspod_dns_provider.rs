@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
-use crate::cloud_api::{self, Backoff, CallError, host_record, send, txt_matches, zone_candidates};
+use crate::cloud_api::{self, Backoff, host_record, send, txt_matches, zone_candidates};
 use crate::config_error::ConfigError;
 use crate::created_records::CreatedRecords;
 use crate::dns_error::DnsError;
@@ -24,6 +24,7 @@ use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
 use crate::request_signing::{CanonicalRequest, sha256_hex};
 use crate::tc3_signer;
+use crate::vendor_error::{VendorError, VendorErrorKind};
 
 /// Provider kind name.
 const KIND: &str = "dnspod";
@@ -49,16 +50,16 @@ const DEFAULT_LINE: &str = "默认";
 const DEFAULT_LINE_ID: &str = "0";
 /// Error code of a record with the same name, type and value as an existing one.
 const RECORD_EXISTS: &str = "InvalidParameter.DomainRecordExist";
-/// Error codes with which the deletion of a record that no longer exists fails.
+/// Error codes of records that do not exist: the deletion of a record that no longer exists
+/// fails with them, and the list of a name without records with the second.
 const RECORD_GONE: [&str; 2] = [
     "InvalidParameter.RecordIdInvalid",
     "ResourceNotFound.NoDataOfRecord",
 ];
-/// Error code of a list without records.
-const NO_RECORDS: &str = "ResourceNotFound.NoDataOfRecord";
-/// Error codes that ask to try again later.
-const RETRYABLE: [&str; 3] = [
-    "FailedOperation.FrequencyLimit",
+/// Error code of a rate limit, besides the `RequestLimitExceeded` codes.
+const FREQUENCY_LIMIT: &str = "FailedOperation.FrequencyLimit";
+/// Error codes of failures that ask to try again later, besides the `InternalError` codes.
+const TRY_AGAIN: [&str; 2] = [
     "FailedOperation.UnknowError",
     "InvalidParameter.OperateFailed",
 ];
@@ -190,7 +191,7 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
     }
 
     /// Adds a TXT record that holds `value`.
-    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
+    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
         let name = self.domain_record_name(fqdn).await?;
         let body = NewRecord {
             domain: &name.domain,
@@ -214,13 +215,13 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
             }
             // The value is already published, for example by an earlier attempt whose answer
             // was lost; cleanup will find the record by its value.
-            Err(error) if error.code() == Some(RECORD_EXISTS) => Ok(()),
+            Err(error) if error.kind() == VendorErrorKind::Conflict => Ok(()),
             Err(error) => Err(error),
         }
     }
 
     /// Deletes the TXT records that hold `value`.
-    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
+    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
         if let Some(record) = self.created.take(fqdn, value) {
             let result = self
                 .delete(&record.domain, record.domain_id, record.record_id)
@@ -241,7 +242,12 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
     }
 
     /// Deletes one record; a record that no longer exists counts as deleted.
-    async fn delete(&self, domain: &str, domain_id: u64, record_id: u64) -> Result<(), CallError> {
+    async fn delete(
+        &self,
+        domain: &str,
+        domain_id: u64,
+        record_id: u64,
+    ) -> Result<(), VendorError> {
         let body = DeleteRecord {
             domain,
             domain_id,
@@ -249,13 +255,16 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
         };
         match self.call::<IgnoredAny>("DeleteRecord", &body).await {
             Ok(_) => Ok(()),
-            Err(error) if error.code().is_some_and(|code| RECORD_GONE.contains(&code)) => Ok(()),
+            Err(error) if error.kind() == VendorErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
     }
 
     /// Lists the TXT records of the host record in `name`.
-    async fn txt_records(&self, name: &DomainRecordName) -> Result<Vec<RecordListItem>, CallError> {
+    async fn txt_records(
+        &self,
+        name: &DomainRecordName,
+    ) -> Result<Vec<RecordListItem>, VendorError> {
         let mut records = Vec::new();
         for _ in 0..MAX_PAGES {
             let body = ListRecords {
@@ -269,7 +278,8 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
             };
             let listed = match self.call::<RecordList>("DescribeRecordList", &body).await {
                 Ok(listed) => listed,
-                Err(error) if error.code() == Some(NO_RECORDS) => break,
+                // A name without records fails with `ResourceNotFound.NoDataOfRecord`.
+                Err(error) if error.kind() == VendorErrorKind::NotFound => break,
                 Err(error) => return Err(error),
             };
             let empty = listed.record_list.is_empty();
@@ -282,7 +292,7 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
     }
 
     /// Finds the domain of the account that holds `fqdn`, and the host record of `fqdn` in it.
-    async fn domain_record_name(&self, fqdn: &Fqdn) -> Result<DomainRecordName, CallError> {
+    async fn domain_record_name(&self, fqdn: &Fqdn) -> Result<DomainRecordName, VendorError> {
         let candidates = zone_candidates(fqdn);
         // The index in `candidates` of the best match so far; lower is more specific.
         let mut best: Option<(usize, DomainListItem)> = None;
@@ -323,7 +333,7 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
             })
         });
         found.ok_or_else(|| {
-            CallError::Dns(DnsError::ZoneNotFound {
+            VendorError::Dns(DnsError::ZoneNotFound {
                 provider: KIND.to_owned(),
                 name: fqdn.to_string(),
             })
@@ -336,9 +346,9 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
         &self,
         action: &str,
         body: &impl Serialize,
-    ) -> Result<R, CallError> {
+    ) -> Result<R, VendorError> {
         let body = serde_json::to_vec(body).map_err(|error| {
-            CallError::Dns(DnsError::Provider {
+            VendorError::Dns(DnsError::Provider {
                 provider: KIND.to_owned(),
                 message: format!("cannot encode the request body: {error}"),
             })
@@ -355,7 +365,11 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
                 .await
                 .and_then(|response| parse_response(&response))
             {
-                Err(error) => backoff.retry_after(error, is_retryable).await?,
+                Err(error) => {
+                    backoff
+                        .retry_after(error, VendorError::is_retryable)
+                        .await?;
+                }
                 result => return result,
             }
         }
@@ -445,7 +459,7 @@ fn signed_request(
     action: &str,
     body: Vec<u8>,
     now: OffsetDateTime,
-) -> Result<Request<Vec<u8>>, CallError> {
+) -> Result<Request<Vec<u8>>, VendorError> {
     // TC3 signs the values of the headers in lowercase.
     let host = config.endpoint.to_ascii_lowercase();
     let signed_action = action.to_ascii_lowercase();
@@ -482,15 +496,22 @@ fn signed_request(
     Ok(builder.body(body)?)
 }
 
-/// Whether a failed call is worth repeating: transient failures and the errors that ask to try
-/// again later.
-fn is_retryable(error: &CallError) -> bool {
-    error.is_transient()
-        || error.code().is_some_and(|code| {
-            code.starts_with("RequestLimitExceeded")
-                || code.starts_with("InternalError")
-                || RETRYABLE.contains(&code)
-        })
+/// Returns what an error response means, by its code and otherwise by its status, which is
+/// usually 200.
+fn error_kind(status: u16, code: &str) -> VendorErrorKind {
+    if code == RECORD_EXISTS {
+        VendorErrorKind::Conflict
+    } else if RECORD_GONE.contains(&code) {
+        VendorErrorKind::NotFound
+    } else if code.starts_with("RequestLimitExceeded") || code == FREQUENCY_LIMIT {
+        VendorErrorKind::RateLimited
+    } else if code.starts_with("InternalError") || TRY_AGAIN.contains(&code) {
+        VendorErrorKind::Transient
+    } else if code.starts_with("AuthFailure") {
+        VendorErrorKind::Unauthorized
+    } else {
+        VendorErrorKind::from_status(status)
+    }
 }
 
 #[derive(Serialize)]
@@ -601,9 +622,9 @@ struct RecordListItem {
 /// Returns the `Response` object of a reply, or the error that it reports.
 ///
 /// API 3.0 reports errors inside `Response`, usually with HTTP status 200.
-fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R, CallError> {
+fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R, VendorError> {
     let status = response.status().as_u16();
-    let unexpected = |reason: &str| CallError::unexpected(status, reason);
+    let unexpected = |reason: &str| VendorError::unexpected(status, reason);
     let mut body: Value = serde_json::from_slice(response.body())
         .map_err(|error| unexpected(&format!("the body is not JSON: {error}")))?;
     let Some(reply) = body.get_mut("Response").map(Value::take) else {
@@ -612,7 +633,12 @@ fn parse_response<R: DeserializeOwned>(response: &Response<Vec<u8>>) -> Result<R
     if let Some(error) = reply.get("Error") {
         let error = ApiError::deserialize(error)
             .map_err(|error| unexpected(&format!("unexpected error object: {error}")))?;
-        return Err(CallError::api(status, error.code, &error.message));
+        return Err(VendorError::api(
+            error_kind(status, &error.code),
+            status,
+            error.code,
+            &error.message,
+        ));
     }
     if !response.status().is_success() {
         return Err(unexpected("the request failed without an error object"));

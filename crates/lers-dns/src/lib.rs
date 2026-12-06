@@ -55,6 +55,8 @@ mod sigv4_signer;
 #[cfg(feature = "_signer-tc3")]
 mod tc3_signer;
 mod txt_record_status;
+#[cfg(feature = "_cloud-api")]
+mod vendor_error;
 mod zone_locator;
 
 pub use concurrency_policy::ConcurrencyPolicy;

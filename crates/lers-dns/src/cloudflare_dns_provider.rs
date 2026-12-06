@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::bearer_signer;
 use crate::cloud_api::{
-    self, Backoff, CallError, path_segment, query_string, send, txt_matches, zone_candidates,
+    self, Backoff, path_segment, query_string, send, txt_matches, zone_candidates,
 };
 use crate::config_error::ConfigError;
 use crate::created_records::CreatedRecords;
@@ -23,6 +23,7 @@ use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
+use crate::vendor_error::{VendorError, VendorErrorKind};
 
 /// Provider kind name.
 const KIND: &str = "cloudflare";
@@ -135,7 +136,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
     }
 
     /// Adds a TXT record that holds `value`.
-    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
+    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
         let zone_id = self.zone_id(fqdn).await?;
         let body = encode(&NewRecord {
             kind: "TXT",
@@ -156,13 +157,13 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
             }
             // The value is already published, for example by an earlier attempt whose answer
             // was lost; cleanup will find the record by its content.
-            Err(error) if error.code() == Some(IDENTICAL_RECORD_EXISTS) => Ok(()),
+            Err(error) if error.kind() == VendorErrorKind::Conflict => Ok(()),
             Err(error) => Err(error),
         }
     }
 
     /// Deletes the TXT records that hold `value`.
-    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), CallError> {
+    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
         if let Some(record) = self.created.take(fqdn, value) {
             let result = self.delete(&record.zone_id, &record.record_id).await;
             if result.is_err() {
@@ -181,16 +182,17 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
     }
 
     /// Deletes one record; a record that no longer exists counts as deleted.
-    async fn delete(&self, zone_id: &str, record_id: &str) -> Result<(), CallError> {
+    async fn delete(&self, zone_id: &str, record_id: &str) -> Result<(), VendorError> {
         let path = format!("/zones/{zone_id}/dns_records/{record_id}");
         match self.call::<Value>(&Method::DELETE, &path, None).await {
-            Ok(_) | Err(CallError::Api { status: 404, .. }) => Ok(()),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == VendorErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
     }
 
     /// Lists the TXT records named `fqdn`.
-    async fn txt_records(&self, zone_id: &str, fqdn: &Fqdn) -> Result<Vec<DnsRecord>, CallError> {
+    async fn txt_records(&self, zone_id: &str, fqdn: &Fqdn) -> Result<Vec<DnsRecord>, VendorError> {
         let per_page = RECORDS_PER_PAGE.to_string();
         let mut records = Vec::new();
         for page in 1..=MAX_PAGES {
@@ -215,7 +217,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
     }
 
     /// Returns the ID of the zone that holds `fqdn`.
-    async fn zone_id(&self, fqdn: &Fqdn) -> Result<String, CallError> {
+    async fn zone_id(&self, fqdn: &Fqdn) -> Result<String, VendorError> {
         if let Some(zone_id) = &self.config.zone_id {
             return Ok(zone_id.clone());
         }
@@ -240,7 +242,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
                 [] => {}
                 [zone] => return Ok(path_segment(&zone.id, "zone ID")?.to_owned()),
                 _ => {
-                    return Err(CallError::Dns(DnsError::Provider {
+                    return Err(VendorError::Dns(DnsError::Provider {
                         provider: KIND.to_owned(),
                         message: format!(
                             "the API token reaches several zones named `{candidate}`; set `zone_id`"
@@ -249,7 +251,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
                 }
             }
         }
-        Err(CallError::Dns(DnsError::ZoneNotFound {
+        Err(VendorError::Dns(DnsError::ZoneNotFound {
             provider: KIND.to_owned(),
             name: fqdn.to_string(),
         }))
@@ -262,7 +264,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
         method: &Method,
         path_and_query: &str,
         body: Option<&[u8]>,
-    ) -> Result<(R, Option<ResultInfo>), CallError> {
+    ) -> Result<(R, Option<ResultInfo>), VendorError> {
         let mut backoff = Backoff::default();
         loop {
             let request = self.request(method, path_and_query, body)?;
@@ -270,7 +272,11 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
                 .await
                 .and_then(|response| parse_response(&response))
             {
-                Err(error) => backoff.retry_after(error, CallError::is_transient).await?,
+                Err(error) => {
+                    backoff
+                        .retry_after(error, VendorError::is_retryable)
+                        .await?;
+                }
                 result => return result,
             }
         }
@@ -281,7 +287,7 @@ impl<T: HttpTransport> CloudflareDnsProvider<T> {
         method: &Method,
         path_and_query: &str,
         body: Option<&[u8]>,
-    ) -> Result<Request<Vec<u8>>, CallError> {
+    ) -> Result<Request<Vec<u8>>, VendorError> {
         let authorization = bearer_signer::authorization(&self.config.api_token)?;
         let mut builder = Request::builder()
             .method(method.clone())
@@ -433,17 +439,17 @@ struct Created {
 /// Returns the `result` of a successful response, or the error it reports.
 fn parse_response<R: DeserializeOwned>(
     response: &Response<Vec<u8>>,
-) -> Result<(R, Option<ResultInfo>), CallError> {
+) -> Result<(R, Option<ResultInfo>), VendorError> {
     let status = response.status().as_u16();
     let envelope: Envelope = serde_json::from_slice(response.body()).map_err(|error| {
-        CallError::unexpected(
+        VendorError::unexpected(
             status,
             &format!("the body is not an API v4 response: {error}"),
         )
     })?;
     if !response.status().is_success() || !envelope.success {
         let Some(first) = envelope.errors.first() else {
-            return Err(CallError::unexpected(
+            return Err(VendorError::unexpected(
                 status,
                 "the response reports a failure without an error",
             ));
@@ -453,20 +459,34 @@ fn parse_response<R: DeserializeOwned>(
             .iter()
             .map(|error| error.message.as_str())
             .collect();
-        return Err(CallError::api(
+        let code = first.code.to_string();
+        return Err(VendorError::api(
+            error_kind(status, &code),
             status,
-            first.code.to_string(),
+            code,
             &messages.join("; "),
         ));
     }
     let result = serde_json::from_value(envelope.result.unwrap_or(Value::Null))
-        .map_err(|error| CallError::unexpected(status, &format!("unexpected result: {error}")))?;
+        .map_err(|error| VendorError::unexpected(status, &format!("unexpected result: {error}")))?;
     Ok((result, envelope.result_info))
 }
 
-fn encode(body: &impl Serialize) -> Result<Vec<u8>, CallError> {
+/// Returns what an error response means: an identical record, a missing record or zone, or
+/// what the status says.
+fn error_kind(status: u16, code: &str) -> VendorErrorKind {
+    if code == IDENTICAL_RECORD_EXISTS {
+        VendorErrorKind::Conflict
+    } else if status == 404 {
+        VendorErrorKind::NotFound
+    } else {
+        VendorErrorKind::from_status(status)
+    }
+}
+
+fn encode(body: &impl Serialize) -> Result<Vec<u8>, VendorError> {
     serde_json::to_vec(body).map_err(|error| {
-        CallError::Dns(DnsError::Provider {
+        VendorError::Dns(DnsError::Provider {
             provider: KIND.to_owned(),
             message: format!("cannot encode the request body: {error}"),
         })
