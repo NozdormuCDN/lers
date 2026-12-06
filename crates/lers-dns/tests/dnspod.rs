@@ -262,7 +262,8 @@ async fn cleanup_succeeds_when_the_record_is_already_gone() -> TestResult {
             "The record ID is invalid.",
         ),
     );
-    expect(&transport, domain_list(&[(DOMAIN_ID, "example.com")]));
+    // The second cleanup has no record ID and lists the records, in the domain that presenting
+    // found.
     expect(
         &transport,
         error(

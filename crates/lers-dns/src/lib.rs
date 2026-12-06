@@ -23,6 +23,8 @@ mod alibaba_dns_provider;
 mod bearer_signer;
 #[cfg(feature = "_cloud-api")]
 mod cloud_api;
+#[cfg(feature = "_engine")]
+mod cloud_vendor;
 #[cfg(feature = "provider-cloudflare")]
 mod cloudflare_dns_provider;
 mod concurrency_policy;
@@ -30,6 +32,8 @@ mod config_deserializer;
 mod config_error;
 #[cfg(feature = "_engine-crud")]
 mod created_records;
+#[cfg(feature = "_engine-crud")]
+mod crud_provider;
 mod dns_error;
 mod dns_provider;
 #[cfg(feature = "provider-dnspod")]
@@ -43,9 +47,12 @@ mod memory_dns_provider;
 mod plugin_registration;
 mod propagation;
 mod provider_config;
+#[cfg(feature = "_engine")]
+mod provider_delegation;
 mod provider_meta;
 mod provider_options;
 mod provider_registry;
+mod record_name_style;
 #[cfg(feature = "_signing")]
 mod request_signing;
 #[cfg(feature = "provider-route53")]
@@ -57,6 +64,8 @@ mod tc3_signer;
 mod txt_record_status;
 #[cfg(feature = "_cloud-api")]
 mod vendor_error;
+#[cfg(feature = "_engine")]
+mod zone_cache;
 mod zone_locator;
 
 pub use concurrency_policy::ConcurrencyPolicy;
@@ -70,6 +79,7 @@ pub use provider_config::ProviderConfig;
 pub use provider_meta::ProviderMeta;
 pub use provider_options::ProviderOptions;
 pub use provider_registry::{ConfigurableProvider, ProviderRegistry};
+pub use record_name_style::RecordNameStyle;
 pub use txt_record_status::TxtRecordStatus;
 pub use zone_locator::ZoneLocator;
 

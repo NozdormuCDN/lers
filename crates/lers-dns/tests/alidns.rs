@@ -275,14 +275,15 @@ async fn cleanup_succeeds_when_the_record_is_already_gone() -> TestResult {
                 "DomainRecordNotBelongToUser",
                 "The DNS record does not exist or you are not authorized to operate on it.",
             ),
+        )
+        // The second cleanup has no record ID and lists the records, in the zone that
+        // presenting found.
+        .expect(
+            Method::POST,
+            &list_url(1),
+            StatusCode::OK,
+            records(&[], 1, 0),
         );
-    expect_example_com(&transport);
-    transport.expect(
-        Method::POST,
-        &list_url(1),
-        StatusCode::OK,
-        records(&[], 1, 0),
-    );
     let provider = provider(&transport)?;
     let name = challenge_name()?;
 

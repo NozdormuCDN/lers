@@ -14,17 +14,17 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use time::OffsetDateTime;
 
 use crate::acs3_signer;
-use crate::cloud_api::{
-    self, Backoff, host_record, query_string, send, txt_matches, zone_candidates,
-};
+use crate::cloud_api::{self, Backoff, query_string, send};
+use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
 use crate::config_error::ConfigError;
-use crate::created_records::CreatedRecords;
+use crate::crud_provider::{CrudProvider, CrudVendor, TxtRecord};
 use crate::dns_error::DnsError;
-use crate::dns_provider::DnsProvider;
 use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
+use crate::provider_delegation::delegate_dns_provider;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
+use crate::record_name_style::RecordNameStyle;
 use crate::request_signing::{CanonicalRequest, EMPTY_BODY_SHA256, hex};
 use crate::vendor_error::{VendorError, VendorErrorKind};
 
@@ -96,16 +96,14 @@ fn default_timeout_secs() -> NonZeroU64 {
 /// a TXT record of its own, so a name can hold several values at once, and cleanup deletes only
 /// the record that holds its value. The zone is the domain in the account whose name is the
 /// longest suffix of the record name.
-pub struct AlibabaDnsProvider<T = ReqwestTransport> {
-    config: AlibabaDnsConfig,
-    transport: T,
-    created: CreatedRecords<String>,
+pub struct AlibabaDnsProvider<T: HttpTransport = ReqwestTransport> {
+    engine: CrudProvider<Alidns<T>>,
 }
 
-/// A domain of the account, and the host record of a name in it.
-struct DomainRecordName {
-    domain_name: String,
-    host_record: String,
+/// The requests of the Alibaba Cloud DNS API.
+struct Alidns<T> {
+    config: AlibabaDnsConfig,
+    transport: T,
 }
 
 impl AlibabaDnsProvider {
@@ -154,96 +152,27 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
             ));
         }
         Ok(Self {
-            config,
-            transport,
-            created: CreatedRecords::default(),
+            engine: CrudProvider::new(Alidns { config, transport }),
         })
     }
+}
 
-    /// Adds a TXT record that holds `value`.
-    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
-        let name = self.domain_record_name(fqdn).await?;
-        let ttl = self.config.ttl.to_string();
-        let params = [
-            ("DomainName", name.domain_name.as_str()),
-            ("RR", name.host_record.as_str()),
-            ("Type", "TXT"),
-            ("Value", value.as_str()),
-            ("TTL", ttl.as_str()),
-        ];
-        match self.call::<AddedRecord>("AddDomainRecord", &params).await {
-            Ok(added) => {
-                self.created.insert(fqdn, value, added.record_id);
-                Ok(())
-            }
-            // The value is already published, for example by an earlier attempt whose answer
-            // was lost; cleanup will find the record by its value.
-            Err(error) if error.kind() == VendorErrorKind::Conflict => Ok(()),
-            Err(error) => Err(error),
-        }
+impl<T: HttpTransport> CloudVendor for Alidns<T> {
+    const KIND: &'static str = KIND;
+    const RECORD_NAME_STYLE: RecordNameStyle = RecordNameStyle::RelativeToZone { apex_marker: "@" };
+    /// The name of the domain, as the account reports it.
+    type Zone = String;
+
+    fn propagation(&self) -> Propagation {
+        cloud_vendor::propagation(self.config.ttl, self.config.propagation_timeout_secs)
     }
 
-    /// Deletes the TXT records that hold `value`.
-    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
-        if let Some(record_id) = self.created.take(fqdn, value) {
-            let result = self.delete(&record_id).await;
-            if result.is_err() {
-                self.created.insert(fqdn, value, record_id);
-            }
-            return result;
-        }
-        let name = self.domain_record_name(fqdn).await?;
-        for record in self.txt_records(&name.domain_name, fqdn).await? {
-            if txt_matches(&record.value, value) {
-                self.delete(&record.record_id).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Deletes one record; a record that no longer exists counts as deleted.
-    async fn delete(&self, record_id: &str) -> Result<(), VendorError> {
-        let params = [("RecordId", record_id)];
-        match self.call::<IgnoredAny>("DeleteDomainRecord", &params).await {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == VendorErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Lists the TXT records named `fqdn` in the domain `domain_name`.
-    async fn txt_records(
+    async fn find_zone(
         &self,
-        domain_name: &str,
-        fqdn: &Fqdn,
-    ) -> Result<Vec<DomainRecord>, VendorError> {
-        let page_size = PAGE_SIZE.to_string();
-        let mut records = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let page_number = page.to_string();
-            let params = [
-                ("DomainName", domain_name),
-                ("SubDomain", fqdn.without_trailing_dot()),
-                ("Type", "TXT"),
-                ("PageNumber", page_number.as_str()),
-                ("PageSize", page_size.as_str()),
-            ];
-            let listed: RecordPage = self.call("DescribeSubDomainRecords", &params).await?;
-            let empty = listed.domain_records.record.is_empty();
-            records.extend(listed.domain_records.record);
-            if empty || records.len() >= listed.total_count {
-                break;
-            }
-        }
-        Ok(records)
-    }
-
-    /// Finds the domain of the account that holds `fqdn`, and the host record of `fqdn` in it.
-    async fn domain_record_name(&self, fqdn: &Fqdn) -> Result<DomainRecordName, VendorError> {
-        for candidate in zone_candidates(fqdn) {
-            let Some(host_record) = host_record(fqdn, &candidate) else {
-                continue;
-            };
+        _: &Fqdn,
+        candidates: &[Fqdn],
+    ) -> Result<Option<ZoneMatch<String>>, VendorError> {
+        for candidate in candidates {
             let params = [
                 ("KeyWord", candidate.without_trailing_dot()),
                 ("SearchMode", "EXACT"),
@@ -255,21 +184,87 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
             let domain = found.domains.domain.into_iter().find(|domain| {
                 [&domain.domain_name, &domain.puny_code]
                     .into_iter()
-                    .any(|name| Fqdn::try_new(name).is_ok_and(|name| name == candidate))
+                    .any(|name| Fqdn::try_new(name).is_ok_and(|name| name == *candidate))
             });
             if let Some(domain) = domain {
-                return Ok(DomainRecordName {
-                    domain_name: domain.domain_name,
-                    host_record,
-                });
+                return Ok(Some(ZoneMatch {
+                    apex: Some(candidate.clone()),
+                    zone: domain.domain_name,
+                }));
             }
         }
-        Err(VendorError::Dns(DnsError::ZoneNotFound {
-            provider: KIND.to_owned(),
-            name: fqdn.to_string(),
-        }))
+        Ok(None)
+    }
+}
+
+impl<T: HttpTransport> CrudVendor for Alidns<T> {
+    /// The record ID.
+    type Record = String;
+
+    async fn create_txt(
+        &self,
+        zone: &String,
+        _: &Fqdn,
+        name: &str,
+        value: &Dns01TxtValue,
+    ) -> Result<String, VendorError> {
+        let ttl = self.config.ttl.to_string();
+        let params = [
+            ("DomainName", zone.as_str()),
+            ("RR", name),
+            ("Type", "TXT"),
+            ("Value", value.as_str()),
+            ("TTL", ttl.as_str()),
+        ];
+        let added: AddedRecord = self.call("AddDomainRecord", &params).await?;
+        Ok(added.record_id)
     }
 
+    async fn list_txt(
+        &self,
+        zone: &String,
+        fqdn: &Fqdn,
+        _: &str,
+    ) -> Result<Vec<TxtRecord<String>>, VendorError> {
+        let page_size = PAGE_SIZE.to_string();
+        let mut records = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let page_number = page.to_string();
+            let params = [
+                ("DomainName", zone.as_str()),
+                ("SubDomain", fqdn.without_trailing_dot()),
+                ("Type", "TXT"),
+                ("PageNumber", page_number.as_str()),
+                ("PageSize", page_size.as_str()),
+            ];
+            let listed: RecordPage = self.call("DescribeSubDomainRecords", &params).await?;
+            let empty = listed.domain_records.record.is_empty();
+            records.extend(
+                listed
+                    .domain_records
+                    .record
+                    .into_iter()
+                    .map(|record| TxtRecord {
+                        record: record.record_id,
+                        content: record.value,
+                    }),
+            );
+            if empty || records.len() >= listed.total_count {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    async fn delete_txt(&self, _: &String, record: &String) -> Result<(), VendorError> {
+        let params = [("RecordId", record.as_str())];
+        self.call::<IgnoredAny>("DeleteDomainRecord", &params)
+            .await
+            .map(drop)
+    }
+}
+
+impl<T: HttpTransport> Alidns<T> {
     /// Calls `action`, retrying transient failures and throttling, and returns the response.
     async fn call<R: DeserializeOwned>(
         &self,
@@ -303,44 +298,16 @@ impl<T: HttpTransport> AlibabaDnsProvider<T> {
     }
 }
 
-impl<T> Debug for AlibabaDnsProvider<T> {
+impl<T: HttpTransport> Debug for AlibabaDnsProvider<T> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AlibabaDnsProvider")
-            .field("config", &self.config)
+            .field("config", &self.engine.vendor().config)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: HttpTransport> DnsProvider for AlibabaDnsProvider<T> {
-    fn name(&self) -> &str {
-        KIND
-    }
-
-    fn propagation(&self) -> Propagation {
-        let defaults = Propagation::default();
-        Propagation {
-            timeout: self
-                .config
-                .propagation_timeout_secs
-                .map_or(defaults.timeout, Duration::from_secs),
-            ttl: self.config.ttl,
-            ..defaults
-        }
-    }
-
-    async fn present(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
-        self.add(fqdn, value)
-            .await
-            .map_err(|error| error.into_dns_error(KIND))
-    }
-
-    async fn cleanup(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
-        self.remove(fqdn, value)
-            .await
-            .map_err(|error| error.into_dns_error(KIND))
-    }
-}
+delegate_dns_provider!(AlibabaDnsProvider);
 
 impl ConfigurableProvider for AlibabaDnsProvider {
     const KIND: &'static str = KIND;

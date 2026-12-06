@@ -13,15 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
-use crate::cloud_api::{self, Backoff, host_record, send, txt_matches, zone_candidates};
+use crate::cloud_api::{self, Backoff, send};
+use crate::cloud_vendor::{self, CloudVendor, ZoneMatch};
 use crate::config_error::ConfigError;
-use crate::created_records::CreatedRecords;
+use crate::crud_provider::{CrudProvider, CrudVendor, TxtRecord};
 use crate::dns_error::DnsError;
-use crate::dns_provider::DnsProvider;
 use crate::field_spec::FieldSpec;
 use crate::propagation::Propagation;
+use crate::provider_delegation::delegate_dns_provider;
 use crate::provider_options::ProviderOptions;
 use crate::provider_registry::ConfigurableProvider;
+use crate::record_name_style::RecordNameStyle;
 use crate::request_signing::{CanonicalRequest, sha256_hex};
 use crate::tc3_signer;
 use crate::vendor_error::{VendorError, VendorErrorKind};
@@ -117,25 +119,21 @@ fn default_timeout_secs() -> NonZeroU64 {
 ///
 /// A new record can take about 30 seconds to appear in the record list, so cleanup deletes a
 /// record that this instance created by the ID returned at creation.
-pub struct DnspodDnsProvider<T = ReqwestTransport> {
+pub struct DnspodDnsProvider<T: HttpTransport = ReqwestTransport> {
+    engine: CrudProvider<Dnspod<T>>,
+}
+
+/// The requests of the DNSPod API.
+struct Dnspod<T> {
     config: DnspodDnsConfig,
     transport: T,
-    created: CreatedRecords<CreatedRecord>,
 }
 
-/// A domain of the account, and the host record of a name in it.
-struct DomainRecordName {
-    domain: String,
-    domain_id: u64,
-    sub_domain: String,
-}
-
-/// A record that this provider created.
-#[derive(Debug)]
-struct CreatedRecord {
-    domain: String,
-    domain_id: u64,
-    record_id: u64,
+/// A domain of the account.
+#[derive(Clone, Debug)]
+struct Domain {
+    name: String,
+    id: u64,
 }
 
 impl DnspodDnsProvider {
@@ -184,116 +182,27 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
             ));
         }
         Ok(Self {
-            config,
-            transport,
-            created: CreatedRecords::default(),
+            engine: CrudProvider::new(Dnspod { config, transport }),
         })
     }
+}
 
-    /// Adds a TXT record that holds `value`.
-    async fn add(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
-        let name = self.domain_record_name(fqdn).await?;
-        let body = NewRecord {
-            domain: &name.domain,
-            domain_id: name.domain_id,
-            sub_domain: &name.sub_domain,
-            record_type: "TXT",
-            record_line: DEFAULT_LINE,
-            record_line_id: DEFAULT_LINE_ID,
-            value: value.as_str(),
-            ttl: self.config.ttl,
-        };
-        match self.call::<NewRecordId>("CreateRecord", &body).await {
-            Ok(created) => {
-                let record = CreatedRecord {
-                    domain: name.domain,
-                    domain_id: name.domain_id,
-                    record_id: created.record_id,
-                };
-                self.created.insert(fqdn, value, record);
-                Ok(())
-            }
-            // The value is already published, for example by an earlier attempt whose answer
-            // was lost; cleanup will find the record by its value.
-            Err(error) if error.kind() == VendorErrorKind::Conflict => Ok(()),
-            Err(error) => Err(error),
-        }
+impl<T: HttpTransport> CloudVendor for Dnspod<T> {
+    const KIND: &'static str = KIND;
+    const RECORD_NAME_STYLE: RecordNameStyle = RecordNameStyle::RelativeToZone { apex_marker: "@" };
+    type Zone = Domain;
+
+    fn propagation(&self) -> Propagation {
+        cloud_vendor::propagation(self.config.ttl, self.config.propagation_timeout_secs)
     }
 
-    /// Deletes the TXT records that hold `value`.
-    async fn remove(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), VendorError> {
-        if let Some(record) = self.created.take(fqdn, value) {
-            let result = self
-                .delete(&record.domain, record.domain_id, record.record_id)
-                .await;
-            if result.is_err() {
-                self.created.insert(fqdn, value, record);
-            }
-            return result;
-        }
-        let name = self.domain_record_name(fqdn).await?;
-        for record in self.txt_records(&name).await? {
-            if txt_matches(&record.value, value) {
-                self.delete(&name.domain, name.domain_id, record.record_id)
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Deletes one record; a record that no longer exists counts as deleted.
-    async fn delete(
+    /// Lists the domains of the account, which the API cannot look up by name, and picks the
+    /// most specific candidate among them.
+    async fn find_zone(
         &self,
-        domain: &str,
-        domain_id: u64,
-        record_id: u64,
-    ) -> Result<(), VendorError> {
-        let body = DeleteRecord {
-            domain,
-            domain_id,
-            record_id,
-        };
-        match self.call::<IgnoredAny>("DeleteRecord", &body).await {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == VendorErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Lists the TXT records of the host record in `name`.
-    async fn txt_records(
-        &self,
-        name: &DomainRecordName,
-    ) -> Result<Vec<RecordListItem>, VendorError> {
-        let mut records = Vec::new();
-        for _ in 0..MAX_PAGES {
-            let body = ListRecords {
-                domain: &name.domain,
-                domain_id: name.domain_id,
-                sub_domain: &name.sub_domain,
-                record_type: "TXT",
-                error_on_empty: "no",
-                offset: records.len(),
-                limit: PAGE_SIZE,
-            };
-            let listed = match self.call::<RecordList>("DescribeRecordList", &body).await {
-                Ok(listed) => listed,
-                // A name without records fails with `ResourceNotFound.NoDataOfRecord`.
-                Err(error) if error.kind() == VendorErrorKind::NotFound => break,
-                Err(error) => return Err(error),
-            };
-            let empty = listed.record_list.is_empty();
-            records.extend(listed.record_list);
-            if empty || records.len() >= listed.record_count_info.total_count {
-                break;
-            }
-        }
-        Ok(records)
-    }
-
-    /// Finds the domain of the account that holds `fqdn`, and the host record of `fqdn` in it.
-    async fn domain_record_name(&self, fqdn: &Fqdn) -> Result<DomainRecordName, VendorError> {
-        let candidates = zone_candidates(fqdn);
+        _: &Fqdn,
+        candidates: &[Fqdn],
+    ) -> Result<Option<ZoneMatch<Domain>>, VendorError> {
         // The index in `candidates` of the best match so far; lower is more specific.
         let mut best: Option<(usize, DomainListItem)> = None;
         let mut offset = 0;
@@ -324,22 +233,89 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
                 break;
             }
         }
-        let found = best.and_then(|(index, domain)| {
-            let sub_domain = host_record(fqdn, &candidates[index])?;
-            Some(DomainRecordName {
-                domain: domain.name,
-                domain_id: domain.domain_id,
-                sub_domain,
-            })
-        });
-        found.ok_or_else(|| {
-            VendorError::Dns(DnsError::ZoneNotFound {
-                provider: KIND.to_owned(),
-                name: fqdn.to_string(),
-            })
-        })
+        Ok(best.map(|(index, domain)| ZoneMatch {
+            apex: Some(candidates[index].clone()),
+            zone: Domain {
+                name: domain.name,
+                id: domain.domain_id,
+            },
+        }))
+    }
+}
+
+impl<T: HttpTransport> CrudVendor for Dnspod<T> {
+    /// The record ID.
+    type Record = u64;
+
+    async fn create_txt(
+        &self,
+        zone: &Domain,
+        _: &Fqdn,
+        name: &str,
+        value: &Dns01TxtValue,
+    ) -> Result<u64, VendorError> {
+        let body = NewRecord {
+            domain: &zone.name,
+            domain_id: zone.id,
+            sub_domain: name,
+            record_type: "TXT",
+            record_line: DEFAULT_LINE,
+            record_line_id: DEFAULT_LINE_ID,
+            value: value.as_str(),
+            ttl: self.config.ttl,
+        };
+        let created: NewRecordId = self.call("CreateRecord", &body).await?;
+        Ok(created.record_id)
     }
 
+    async fn list_txt(
+        &self,
+        zone: &Domain,
+        _: &Fqdn,
+        name: &str,
+    ) -> Result<Vec<TxtRecord<u64>>, VendorError> {
+        let mut records = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let body = ListRecords {
+                domain: &zone.name,
+                domain_id: zone.id,
+                sub_domain: name,
+                record_type: "TXT",
+                error_on_empty: "no",
+                offset: records.len(),
+                limit: PAGE_SIZE,
+            };
+            let listed = match self.call::<RecordList>("DescribeRecordList", &body).await {
+                Ok(listed) => listed,
+                // A name without records fails with `ResourceNotFound.NoDataOfRecord`.
+                Err(error) if error.kind() == VendorErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            };
+            let empty = listed.record_list.is_empty();
+            records.extend(listed.record_list.into_iter().map(|record| TxtRecord {
+                record: record.record_id,
+                content: record.value,
+            }));
+            if empty || records.len() >= listed.record_count_info.total_count {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    async fn delete_txt(&self, zone: &Domain, record: &u64) -> Result<(), VendorError> {
+        let body = DeleteRecord {
+            domain: &zone.name,
+            domain_id: zone.id,
+            record_id: *record,
+        };
+        self.call::<IgnoredAny>("DeleteRecord", &body)
+            .await
+            .map(drop)
+    }
+}
+
+impl<T: HttpTransport> Dnspod<T> {
     /// Calls `action` with `body`, retrying transient failures and rate limits, and returns the
     /// response.
     async fn call<R: DeserializeOwned>(
@@ -376,44 +352,16 @@ impl<T: HttpTransport> DnspodDnsProvider<T> {
     }
 }
 
-impl<T> Debug for DnspodDnsProvider<T> {
+impl<T: HttpTransport> Debug for DnspodDnsProvider<T> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("DnspodDnsProvider")
-            .field("config", &self.config)
+            .field("config", &self.engine.vendor().config)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: HttpTransport> DnsProvider for DnspodDnsProvider<T> {
-    fn name(&self) -> &str {
-        KIND
-    }
-
-    fn propagation(&self) -> Propagation {
-        let defaults = Propagation::default();
-        Propagation {
-            timeout: self
-                .config
-                .propagation_timeout_secs
-                .map_or(defaults.timeout, Duration::from_secs),
-            ttl: self.config.ttl,
-            ..defaults
-        }
-    }
-
-    async fn present(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
-        self.add(fqdn, value)
-            .await
-            .map_err(|error| error.into_dns_error(KIND))
-    }
-
-    async fn cleanup(&self, fqdn: &Fqdn, value: &Dns01TxtValue) -> Result<(), DnsError> {
-        self.remove(fqdn, value)
-            .await
-            .map_err(|error| error.into_dns_error(KIND))
-    }
-}
+delegate_dns_provider!(DnspodDnsProvider);
 
 impl ConfigurableProvider for DnspodDnsProvider {
     const KIND: &'static str = KIND;

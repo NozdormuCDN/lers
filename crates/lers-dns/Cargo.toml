@@ -39,8 +39,11 @@ provider-route53 = [
 #
 # HTTP transport, retries and errors of the providers that call a cloud API.
 _cloud-api = ["dep:http", "dep:lers-http", "dep:tracing", "tokio/time"]
+# What both record engines share: the vendor trait, the zone cache and the delegation to an
+# engine.
+_engine = ["_cloud-api"]
 # The engine of providers whose API creates and deletes one TXT record per value.
-_engine-crud = ["_cloud-api"]
+_engine-crud = ["_engine"]
 # The engine of providers whose API replaces the whole TXT record set of a name.
 _engine-rrset = ["_cloud-api", "tokio/sync"]
 # Percent-encoding and canonical query strings.
