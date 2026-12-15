@@ -59,6 +59,7 @@ tracing = "0.1.44"
 # CLI
 clap = { version = "4.6", features = ["derive"] }
 miette = { version = "7.6", features = ["fancy"] }
+mimalloc = "0.1.52"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
 
 # Testing

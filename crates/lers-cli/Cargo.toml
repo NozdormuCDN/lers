@@ -30,6 +30,7 @@ lers-proto.workspace = true
 lers-solver.workspace = true
 lers-storage.workspace = true
 miette.workspace = true
+mimalloc.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 secrecy.workspace = true

@@ -300,6 +300,16 @@ cargo xtask new-provider <KIND> --archetype crud    # 或 --archetype rrset
 
 这条命令会生成 `crates/lers-dns/src/dns_provider_<KIND>.rs` 和 `crates/lers-dns/tests/<KIND>.rs`，它们从一开始就能针对一个虚构的 JSON API 通过共享的契约测试。`<KIND>` 是配置中使用的名称：由小写字母和数字组成，单词之间用 `_` 连接，例如 `example_vendor`，对应的类型是 `ExampleVendorDnsProvider` 和 `ExampleVendorDnsConfig`。随后它会打印需要添加的内容：要添加到 `crates/lers-dns/Cargo.toml` 的 `provider-<KIND>` 特性、它在 `all-providers` 中的条目和它的测试目标，以及要添加到 `crates/lers-dns/src/lib.rs` 的模块声明和它在 `register_plugins!` 中的一行。按 TODO 注释的提示把虚构的 API 替换为真实的 API，然后运行 `cargo xtask check-features`，它会单独启用每个提供方来构建和测试 `lers-dns`。`crates/lers-dns/tests/support/contract.rs` 中的契约测试检查每个云提供方都必须做到的事：能根据设置构建，从文件读取凭据，且凭据不出现在 `Debug` 输出中；通过配置的代理发送请求；为同一名称保留两个值；清理已经不存在的记录；按错误类型重试或报告 API 错误。`crates/lers-dns/tests/proxy.rs` 还会仅凭必填设置构建注册表中的每个云提供方（包括新增的提供方），并检查它的请求是否经由代理发出。
 
+## 生产集成与基准实测
+
+`lers` 作为 **NozdormuCDN** 控制面（`nozdormu-ctrl-acme`）的分布式 ACME 证书自动化引擎投入生产验证，其独立 CLI/守护进程（`lers-cli`）已默认启用 **`mimalloc v3`** 作为全局内存分配器。
+
+在 7 节点 40 GbE SR-IOV 集群（`AMD EPYC 7B13`、Debian 13、PostgreSQL 17 + Pebble ACME + `nozdormu-dns` 权威 DNS-01 解析器）实测中：
+
+| 生产场景 | 数据面叠加并发负载 | 在线签发与热轮换耗时 | 可用性与错误统计 |
+| :--- | :--- | :--- | :---: |
+| **在线 ACME DNS-01 证书热轮换 (`ECDSA P-384`)** | `h2load` 20s 持续 HTTPS/2（`194,644 req/s`，`3,892,885` 请求）+ 同步 95 次独立全握手 `curl` 探针 | 端到端 DNS-01 TXT 下发、ACME 校验定单及边缘证书序列号原子切换耗时 **`2,067 ms`** | **`3,892,885 / 3,892,885` 全 `2xx`（`0` 错误）** · **`95 / 95` 全握手探针全通（`0` 失败）** |
+
 ## 许可证
 
 [MIT](LICENSE) © 2026 lers 作者

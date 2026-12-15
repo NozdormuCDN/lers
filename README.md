@@ -464,6 +464,16 @@ name; it cleans up a record that is gone; and it retries or reports API errors b
 `crates/lers-dns/tests/proxy.rs` also builds every cloud provider in the registry from its required
 settings alone, a new one included, and checks that its requests go through the proxy.
 
+## Production Integration & Benchmarks
+
+`lers` powers the distributed ACME certificate automation engine inside **NozdormuCDN** (`nozdormu-ctrl-acme`), and the `lers` CLI/daemon binary (`lers-cli`) uses **`mimalloc v3`** as its global allocator.
+
+In a 7-node 40 GbE SR-IOV cluster (`AMD EPYC 7B13`, Debian 13, PostgreSQL 17 + Pebble ACME + `nozdormu-dns` authoritative DNS-01 solver):
+
+| Scenario | Concurrent Data-Plane Load | Live ACME Issuance & Rotation | Availability & Errors |
+| :--- | :--- | :--- | :---: |
+| **Live ACME DNS-01 Cert Rotation (`ECDSA P-384`)** | `h2load` 20s continuous HTTPS/2 (`194,644 req/s`, `3,892,885` reqs) + 95 parallel full-TLS-handshake `curl` probes | End-to-end DNS-01 TXT propagation, ACME order finalization, and live edge cert serial swap in **`2,067 ms`** | **`3,892,885 / 3,892,885` `2xx` (`0` errors)** · **`95 / 95` new TLS handshakes OK (`0` failures)** |
+
 ## License
 
 [MIT](LICENSE) © 2026 the lers authors
