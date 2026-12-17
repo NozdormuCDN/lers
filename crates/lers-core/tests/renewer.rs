@@ -39,6 +39,16 @@ const NAME: &str = "example.com";
 // Mock CA
 // ---------------------------------------------------------------------------
 
+tokio::task_local! {
+    static TEST_NOW: OffsetDateTime;
+}
+
+fn ca_now() -> OffsetDateTime {
+    TEST_NOW
+        .try_with(|now| *now)
+        .unwrap_or_else(|_| OffsetDateTime::now_utc())
+}
+
 /// How the CA answers ARI requests.
 #[derive(Clone, Copy, Debug)]
 enum Ari {
@@ -286,7 +296,7 @@ impl CaState {
                 end,
                 retry_after,
             } => {
-                let now = OffsetDateTime::now_utc();
+                let now = ca_now();
                 let (Ok(start), Ok(end)) =
                     ((now + start).format(&Rfc3339), (now + end).format(&Rfc3339))
                 else {
@@ -314,7 +324,7 @@ impl CaState {
         let der = base64url::decode(csr)?;
         let mut csr =
             CertificateSigningRequestParams::from_der(&CertificateSigningRequestDer::from(der))?;
-        let now = OffsetDateTime::now_utc();
+        let now = ca_now();
         csr.params.not_before = now - Duration::minutes(1);
         csr.params.not_after = now + Duration::days(90);
         csr.params.serial_number = Some(SerialNumber::from(
@@ -516,6 +526,12 @@ impl Harness {
         })
     }
 
+    async fn check_at(&mut self, now: OffsetDateTime) -> lers_core::Checked {
+        // Recreate the renewer to exercise persisted state rather than process-local timers.
+        self.renewer = Renewer::new(self.store.clone(), *self.renewer.policy()).with_clock(ca_now);
+        TEST_NOW.scope(now, self.check()).await
+    }
+
     async fn check(&mut self) -> lers_core::Checked {
         let events = self.events.clone();
         let deployed = self.deployed.clone();
@@ -572,6 +588,89 @@ fn future_window() -> Ari {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn renewal_clock_preserves_retry_after_and_deploys_once() -> TestResult {
+    let start = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
+    let ca = MockCa::new(Ari::Window {
+        start: Duration::minutes(30),
+        end: Duration::minutes(31),
+        retry_after: Some(21_600),
+    })?;
+    let mut harness = Harness::new(ca.clone(), RenewalPolicy::default()).await?;
+    let first = harness.check_at(start).await;
+    let CheckOutcome::Renewed { metadata: old } = first.outcome else {
+        panic!("expected issuance")
+    };
+    let due = first.next_check;
+    assert!((start + Duration::minutes(30)..start + Duration::minutes(31)).contains(&due));
+    let before = harness.check_at(due - Duration::nanoseconds(1)).await;
+    assert!(
+        matches!(before.outcome, CheckOutcome::Scheduled { at, reason: RenewalReason::AriWindow } if at == due)
+    );
+    ca.reject_next_order(Rejection {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        kind: "rateLimited",
+        retry_after: Some(7200),
+    });
+    let failed = harness.check_at(due).await;
+    assert!(matches!(failed.outcome, CheckOutcome::Failed { .. }));
+    let retry = due + Duration::hours(2);
+    assert_eq!(failed.next_check, retry);
+    assert_eq!(harness.state().await?.retry_at, Some(retry));
+    let waiting = harness.check_at(retry - Duration::nanoseconds(1)).await;
+    assert!(matches!(waiting.outcome, CheckOutcome::BackingOff { until } if until == retry));
+    assert_eq!(harness.stored().await?.metadata(), &old);
+    assert_eq!(ca.new_orders().len(), 2);
+    assert_eq!(ca.renewal_info_requests(), 1);
+    let renewed = harness.check_at(retry).await;
+    let CheckOutcome::Renewed { metadata: new } = renewed.outcome else {
+        panic!("expected renewal")
+    };
+    assert_ne!(new.serial_hex, old.serial_hex);
+    for _ in 0..2 {
+        let repeat = harness.check_at(retry).await;
+        assert!(matches!(repeat.outcome, CheckOutcome::Scheduled { .. }));
+        assert_eq!(repeat.next_check, renewed.next_check);
+    }
+    assert_eq!(ca.new_orders().len(), 3);
+    assert_eq!(ca.renewal_info_requests(), 2);
+    assert_eq!(harness.deployed.take(), [old.serial_hex, new.serial_hex]);
+    assert_eq!(harness.state().await?.failures, 0);
+    assert_eq!(harness.state().await?.retry_at, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewal_clock_expiry_skips_old_ari_and_repeated_deployment() -> TestResult {
+    let start = OffsetDateTime::from_unix_timestamp(1_800_000_000)?;
+    let ca = MockCa::new(future_window())?;
+    let mut harness = Harness::new(ca.clone(), RenewalPolicy::default()).await?;
+    let first = harness.check_at(start).await;
+    let CheckOutcome::Renewed { metadata: old } = first.outcome else {
+        panic!("expected issuance")
+    };
+    assert_eq!(first.next_check, start + Duration::hours(6));
+    harness.events.take();
+    let renewed = harness.check_at(old.not_after).await;
+    let CheckOutcome::Renewed { metadata: new } = renewed.outcome else {
+        panic!("expected renewal")
+    };
+    assert!(
+        harness
+            .events
+            .take()
+            .iter()
+            .any(|e| e.starts_with("renewing Due(Expired)"))
+    );
+    assert_eq!(new.not_after, old.not_after + Duration::days(90));
+    let repeat = harness.check_at(old.not_after).await;
+    assert!(matches!(repeat.outcome, CheckOutcome::Scheduled { .. }));
+    assert_eq!(ca.new_orders().len(), 2);
+    assert_eq!(ca.renewal_info_requests(), 2);
+    assert_eq!(harness.deployed.take(), [old.serial_hex, new.serial_hex]);
+    Ok(())
+}
 
 #[tokio::test]
 async fn issues_a_missing_certificate_then_waits_for_the_ari_window() -> TestResult {

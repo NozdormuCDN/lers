@@ -744,6 +744,35 @@ fn request(names: &[&str]) -> Result<IssueRequest, BoxError> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
+async fn each_challenge_kind_releases_its_lease_before_issuance_returns() -> TestResult {
+    let chains = Chains::generate()?;
+    for kind in [
+        ChallengeType::Http01,
+        ChallengeType::TlsAlpn01,
+        ChallengeType::Dns01,
+    ] {
+        let kinds = std::slice::from_ref(&kind);
+        let ca = MockCa::new(&chains).authorization(
+            "www",
+            "www.example.com",
+            "pending",
+            kinds,
+            Validation::ValidAfter(1),
+        );
+        let harness = Harness::new(ca, kinds, IssueOptions::default()).await?;
+        let (result, events) = harness.issue(request(&["www.example.com"])?).await;
+        result?;
+        assert_eq!(
+            harness.journal.entries(),
+            ["present www.example.com", "cleanup www.example.com"],
+            "{kind}"
+        );
+        assert!(events.contains(&format!("submitted www.example.com {kind}")));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn reuses_valid_authorizations_and_honors_retry_after() -> TestResult {
     let chains = Chains::generate()?;
     let ca = MockCa::new(&chains)

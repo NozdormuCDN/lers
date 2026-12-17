@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::time::Duration;
 
 use lers_http::HttpTransport;
 use lers_proto::AriCertId;
@@ -59,6 +58,7 @@ use crate::renewal_timing;
 pub struct Renewer<S> {
     store: S,
     policy: RenewalPolicy,
+    now: fn() -> OffsetDateTime,
 }
 
 /// What a check found out before issuing anything; see [`Renewer::plan`].
@@ -175,7 +175,19 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
     /// Creates a renewer that keeps certificates and renewal state in `store`.
     #[must_use]
     pub fn new(store: S, policy: RenewalPolicy) -> Self {
-        Self { store, policy }
+        Self {
+            store,
+            policy,
+            now: OffsetDateTime::now_utc,
+        }
+    }
+
+    /// Uses `now` for renewal scheduling instead of the system clock. This does not change
+    /// transport timeouts or the clock used by the issuer.
+    #[must_use]
+    pub fn with_clock(mut self, now: fn() -> OffsetDateTime) -> Self {
+        self.now = now;
+        self
     }
 
     /// Returns the store.
@@ -211,7 +223,9 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
     {
         let plan = match self.plan(certificate, &on_event).await {
             Ok(plan) => plan,
-            Err(error) => return failed_check(error, None),
+            Err(error) => {
+                return failed_check(error, (self.now)() + renewal_timing::FIRST_FAILURE_BACKOFF);
+            }
         };
         let (outcome, plan) = match plan.action {
             PlannedAction::RenewAt { at, reason } => {
@@ -227,14 +241,14 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
                         // Planning again fetches the new certificate's ARI response right away.
                         self.plan(certificate, &on_event).await.ok(),
                     ),
-                    Err((error, retry_at)) => return failed_check(error, Some(retry_at)),
+                    Err((error, retry_at)) => return failed_check(error, retry_at),
                 }
             }
         };
         let Some(plan) = plan else {
             return Checked {
                 outcome,
-                next_check: after(renewal_timing::FIRST_FAILURE_BACKOFF),
+                next_check: (self.now)() + renewal_timing::FIRST_FAILURE_BACKOFF,
             };
         };
         let next_check = plan.next_check;
@@ -293,7 +307,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             publish(certificate, bundle, &on_event).await;
         }
 
-        let now = OffsetDateTime::now_utc();
+        let now = (self.now)();
         let ari = metadata
             .and_then(|metadata| self.ari_target(certificate.issuer().client(), metadata, now));
         if let Some(cert_id) = ari
@@ -304,6 +318,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             refresh_renewal_info(
                 certificate.issuer().client(),
                 cert_id,
+                self.now,
                 &mut state,
                 &on_event,
             )
@@ -324,7 +339,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             })
             .await;
         }
-        let now = OffsetDateTime::now_utc();
+        let now = (self.now)();
         let action = match metadata {
             None => PlannedAction::Issue,
             Some(metadata) => {
@@ -486,7 +501,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             Ok(bundle) => bundle,
             Err(error) => {
                 let mut state = plan.state;
-                let retry_at = record_failure(&mut state, &error);
+                let retry_at = record_failure(&mut state, &error, (self.now)());
                 self.save_state(&name, &state, on_event).await;
                 return Err((error, retry_at));
             }
@@ -568,7 +583,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
             current, mut state, ..
         } = plan;
         let mut bundle = current?;
-        let now = OffsetDateTime::now_utc();
+        let now = (self.now)();
         if bundle.metadata().not_after <= now {
             return None;
         }
@@ -594,7 +609,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
                 .client()
                 .download_optional_alternate(&url, bundle.chain_pem())
                 .await;
-            let now = OffsetDateTime::now_utc();
+            let now = (self.now)();
             let failures = find_download(&state, &url).map_or(0, |download| download.failures);
             match fetched {
                 Ok(OptionalAlternate::Ready(chain)) => {
@@ -673,7 +688,7 @@ impl<S: CertStore + RenewalStateStore> Renewer<S> {
         E: AsyncFn(&RenewalEvent<'_>),
     {
         if let Err(error) = self.store.save_certificate(bundle).await {
-            let now = OffsetDateTime::now_utc();
+            let now = (self.now)();
             for url in downloaded {
                 let failures =
                     find_download(state, url).map_or(0, |download| download.failures) + 1;
@@ -749,6 +764,7 @@ fn schedule_download(
 async fn refresh_renewal_info<T, E>(
     client: &AcmeClient<AccountBound, T>,
     cert_id: &AriCertId,
+    clock: fn() -> OffsetDateTime,
     state: &mut RenewalState,
     on_event: &E,
 ) where
@@ -756,7 +772,7 @@ async fn refresh_renewal_info<T, E>(
     E: AsyncFn(&RenewalEvent<'_>),
 {
     let fetched = client.fetch_renewal_info(cert_id).await;
-    let now = OffsetDateTime::now_utc();
+    let now = clock();
     match fetched {
         Ok(response) => {
             let window = response.renewal_info.suggested_window;
@@ -835,8 +851,11 @@ fn fresh_state(serial_hex: Option<String>) -> RenewalState {
 }
 
 /// Records a failed attempt and returns the earliest time of the next one.
-fn record_failure(state: &mut RenewalState, error: &RenewError) -> OffsetDateTime {
-    let now = OffsetDateTime::now_utc();
+fn record_failure(
+    state: &mut RenewalState,
+    error: &RenewError,
+    now: OffsetDateTime,
+) -> OffsetDateTime {
     state.failures = state.failures.saturating_add(1);
     let backoff = renewal_timing::failure_backoff(state.failures, entropy());
     let requested = match error {
@@ -856,15 +875,11 @@ fn record_failure(state: &mut RenewalState, error: &RenewError) -> OffsetDateTim
     retry_at
 }
 
-fn failed_check(error: RenewError, retry_at: Option<OffsetDateTime>) -> Checked {
+fn failed_check(error: RenewError, next_check: OffsetDateTime) -> Checked {
     Checked {
         outcome: CheckOutcome::Failed { error },
-        next_check: retry_at.unwrap_or_else(|| after(renewal_timing::FIRST_FAILURE_BACKOFF)),
+        next_check,
     }
-}
-
-fn after(delay: Duration) -> OffsetDateTime {
-    OffsetDateTime::now_utc() + delay
 }
 
 /// Random value for the renewal state. Without a random source, the current time still spreads
