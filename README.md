@@ -474,6 +474,14 @@ In a 7-node 40 GbE SR-IOV cluster (`AMD EPYC 7B13`, Debian 13, PostgreSQL 17 + P
 | :--- | :--- | :--- | :---: |
 | **Live ACME DNS-01 Cert Rotation (`ECDSA P-384`)** | `h2load` 20s continuous HTTPS/2 (`194,644 req/s`, `3,892,885` reqs) + 95 parallel full-TLS-handshake `curl` probes | End-to-end DNS-01 TXT propagation, ACME order finalization, and live edge cert serial swap in **`2,067 ms`** | **`3,892,885 / 3,892,885` `2xx` (`0` errors)** · **`95 / 95` new TLS handshakes OK (`0` failures)** |
 
+### 2026-12-19 Frozen Baseline Verification Summary
+
+Detailed verification records are documented in [docs/RELEASE_VERIFICATION_20261219.zh-CN.md](docs/RELEASE_VERIFICATION_20261219.zh-CN.md) (baseline `a83ca54`):
+
+- **Code & Tooling Updates**: Pure-Rust RFC 8555 ACME client/renewer (`Renewer::with_clock` deterministic clock injection, expanded `issuer`/`renewer` unit tests), `mimalloc v3` global allocator in `lers-cli`, `cargo doc --workspace --no-deps --all-features` under `-D warnings` (`rc=0`), and `15/15` whitelisted unit tests passing (`failed=0`).
+- **Live Cluster Pebble ACME & Zero-Drop Rotation (`G4.3` & `G5.2`)**: Verified live `ECDSA P-384` issuance and forward/reverse rotation against Pebble (`G4.3` zero-drop rotation during a `67,108,864`-byte in-flight stream; `G5.2` end-to-end ACME order/challenge/reload cycle in **`2.47 s`** on `A'` and **`477.8 ms`** on `B'`), with `0` errors across all HTTP/1.1, HTTP/2, and HTTP/3 traffic.
+- **Release Readiness**: Standalone offline `lers` Pebble integration tests remain `blocked` offline (no local Pebble image/binary), while live cluster `G4.3`/`G5.2` Pebble rotation passed; multi-day cluster soak (`G5.2`/`G5.3`/`G1`) and external `cargo-deny` auditing remain pre-release follow-up items.
+
 ## License
 
 [MIT](LICENSE) © 2026 the lers authors

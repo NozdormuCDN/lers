@@ -310,6 +310,14 @@ cargo xtask new-provider <KIND> --archetype crud    # 或 --archetype rrset
 | :--- | :--- | :--- | :---: |
 | **在线 ACME DNS-01 证书热轮换 (`ECDSA P-384`)** | `h2load` 20s 持续 HTTPS/2（`194,644 req/s`，`3,892,885` 请求）+ 同步 95 次独立全握手 `curl` 探针 | 端到端 DNS-01 TXT 下发、ACME 校验定单及边缘证书序列号原子切换耗时 **`2,067 ms`** | **`3,892,885 / 3,892,885` 全 `2xx`（`0` 错误）** · **`95 / 95` 全握手探针全通（`0` 失败）** |
 
+### 2026-12-19 冻结基线验证摘要
+
+完整实测口径与变更记录请参阅 **[docs/RELEASE_VERIFICATION_20261219.zh-CN.md](docs/RELEASE_VERIFICATION_20261219.zh-CN.md)**（验证基线 `a83ca54`）：
+
+- **代码与门禁更新**：纯 Rust RFC 8555 ACME 客户端与续期引擎（`Renewer::with_clock` 可注入时钟调度与 `issuer`/`renewer` 单测扩充）、`lers-cli` 默认启用 `mimalloc v3` 全局分配器、`cargo doc --workspace --no-deps --all-features`（`-D warnings`）通过（`rc=0`），以及 `15/15` 白名单单元测试通过（`failed=0`）。
+- **在线集群 Pebble ACME 签发与零中断热轮换（`G4.3` & `G5.2`）**：真实 Pebble 环境下完成 `ECDSA P-384` 签发及前向/反向热轮换实测（`G4.3` 在 `67,108,864` 字节在途长流期间零中断切换；`G5.2` 端到端 ACME 订单/质询/重载全周期耗时 **`2.47 s`**（`A'`）与 **`477.8 ms`**（`B'`）），叠加 HTTP/1.1、HTTP/2 与 HTTP/3 流量全程 `0` 错误。
+- **发布就绪度**：离线单仓独立 Pebble 集成测试因本地无 Pebble 镜像或二进制保持 `blocked`（集群在线 `G4.3`/`G5.2` Pebble 轮换已实测通过）；多日集群浸泡标定（`G5.2`/`G5.3`/`G1`）与外部 `cargo-deny` 审计仍为正式发版前的后续待办事项。
+
 ## 许可证
 
 [MIT](LICENSE) © 2026 lers 作者
